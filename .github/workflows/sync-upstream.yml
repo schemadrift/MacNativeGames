@@ -51,7 +51,8 @@ jobs:
             git remote add upstream "${UPSTREAM_URL}"
           fi
 
-          UPSTREAM_BRANCH="$(git ls-remote --symref "${UPSTREAM_URL}" HEAD | awk '/^ref:/ { sub("refs/heads/", "", $2); print $2; exit }')"
+          remote_head="$(git ls-remote --symref "${UPSTREAM_URL}" HEAD)"
+          UPSTREAM_BRANCH="$(awk '/^ref:/ { sub("refs/heads/", "", $2); print $2; exit }' <<< "${remote_head}")"
           if [[ -z "${UPSTREAM_BRANCH}" ]]; then
             echo "::error::Could not read the default branch of ${UPSTREAM_REPO}."
             exit 1
@@ -122,6 +123,7 @@ jobs:
             # can see a current merge-base, then merge the upstream tip.
             merge_base="$(git merge-base "${local_sha}" "${upstream_sha}" || true)"
             rewritten_match=""
+            upstream_trees="$(git log "upstream/${UPSTREAM_BRANCH}" --format='%H %T')"
             if [[ -n "${merge_base}" ]]; then
               fork_commits="$(git rev-list "${merge_base}..${local_sha}")"
             else
@@ -130,7 +132,7 @@ jobs:
             while read -r commit; do
               [[ -z "${commit}" ]] && continue
               tree="$(git rev-parse "${commit}^{tree}")"
-              match="$(git log "upstream/${UPSTREAM_BRANCH}" --format='%H %T' | awk -v t="${tree}" '$2 == t { print $1; exit }')"
+              match="$(awk -v t="${tree}" '$2 == t { print $1; exit }' <<< "${upstream_trees}")"
               if [[ -n "${match}" ]] && ! git merge-base --is-ancestor "${match}" HEAD; then
                 rewritten_match="${match}"
                 echo "Found rewritten upstream commit ${match} with the same tree as fork commit ${commit}."
@@ -155,10 +157,11 @@ jobs:
             fi
           fi
 
-          if git diff --name-only "origin/${TARGET_BRANCH}" HEAD | grep -q '^\.github/workflows/'; then
+          changed_workflows="$(git diff --name-only "origin/${TARGET_BRANCH}" HEAD -- .github/workflows)"
+          if [[ -n "${changed_workflows}" ]]; then
             if [[ "${USING_GITHUB_TOKEN}" == "true" ]]; then
               echo "Changed workflow files:"
-              git diff --name-only "origin/${TARGET_BRANCH}" HEAD -- .github/workflows
+              printf '%s\n' "${changed_workflows}"
               fail_sync "This merge updates files under .github/workflows, and GITHUB_TOKEN cannot push workflow file changes. Add a repository secret named SYNC_TOKEN with permission to write contents and workflow files, then re-run."
             fi
           fi
