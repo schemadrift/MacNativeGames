@@ -18,7 +18,10 @@ Steps (each is skipped when its verified output already exists, so a failed run 
 Everything written stays in the work folder, which Git ignores; it holds game data, so never share or commit it.
 """
 import argparse
+import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,8 +33,89 @@ GAMES = GAME_DIR.parent
 if str(GAME_DIR.parents[1]) not in sys.path:   # the repository root, after this folder's own modules
     sys.path.append(str(GAME_DIR.parents[1]))
 from tools.port_app.make_path import make_path  # noqa: E402  every port's make WORK= (issue #2284)
+from tools.port_app.adapter import developer_dir  # noqa: E402  Xcode's, else the command line tools' (reports 68-75)
 SPIRV_CROSS = ("https://github.com/KhronosGroup/SPIRV-Cross.git", "aa217aeb6c9f0ace7a0ab233b28807edf45eb165")
 MODULES = ("main", "sdk", "subsdk0")
+LIST = GAME_DIR / "assets/shader_list.tsv"   # the shader list the seed tool translates (prepare_odyssey_shader_seed.py)
+
+
+def runtime_chain():
+    """The translation chain this runtime reads (third_party/d2r_gfx/gfx/nvn/dmsh_chain.h): the seed must be made for it."""
+    text = (GAME_DIR / "third_party/d2r_gfx/gfx/nvn/dmsh_chain.h").read_text()
+    return re.search(r'#define DMSH_CHAIN "([^"]+)"', text).group(1)
+
+
+def seed_ready(seed):
+    """A finished seed for this runtime's chain: its manifest names the chain and its files, every file there (Mario Kart
+    8 Deluxe's build_mk8dx.py seed_ready). The runtime refuses a seed of another chain on import."""
+    try:
+        manifest = json.loads((seed / "seed-manifest.json").read_text())
+        return bool(manifest.get("chain") == runtime_chain() and manifest.get("files")
+                    and all((seed / name).is_file() for name in manifest["files"]))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def list_sha256():
+    """The SHA-256 of the game's shader list (assets/shader_list.tsv), None without one."""
+    return hashlib.sha256(LIST.read_bytes()).hexdigest() if LIST.is_file() else None
+
+
+def seed_list_current(seed):
+    """Whether the seed was made with the game's shader list as it is now: its manifest's shader_list_sha256, part of the
+    shared seed tool's identity (third_party/totk-scripts/prepare_shader_seed.py prepare), as Mario Kart 8 Deluxe's
+    build_mk8dx.py seed_list_current. A list the shader inbox grew names bind states the seed has not translated."""
+    try:
+        made = json.loads((seed / "seed-manifest.json").read_text()).get("shader_list_sha256")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return made == list_sha256()
+
+
+def shader_seed(py, work, jobs, developer_dir, skip=False, update=False):
+    """Step 7, of the full build and of the update (games/odyssey/build.py): the whole-game seed made, or brought up to
+    a grown shader list (its new bind states translated, the rest reused through the tool's translation cache beside the
+    seed, as Tears of the Kingdom's express update translates a grown list's new shaders: update_runtime.py
+    list_adds_shaders), then its Metal libraries. An update leaves a work folder built with --skip-seed without one.
+    Before 2026-12-09 a seed was kept whatever the list said, and the update had no seed step."""
+    seed = work / "build/shader-seed"
+    env = {"ODYSSEY_WORK": str(work)}
+    if skip:
+        print("   skipped (--skip-seed)")
+        return
+    ready = seed_ready(seed)
+    if ready and seed_list_current(seed):
+        print("   seed already prepared")
+    elif ready:
+        print("   the game's shader list changed since the seed was made: its new bind states are translated, the rest "
+              "of the seed is reused")
+        run([py, "scripts/prepare_odyssey_shader_seed.py", "--output", seed], env=env)
+        run([py, "scripts/prepare_odyssey_shader_seed.py", "--output", seed, "--rules"], env=env)
+    elif update and not (seed / "seed-manifest.json").is_file():
+        print("   no seed in this work folder (built with --skip-seed): the update leaves it without one")
+        return
+    else:
+        if (seed / "seed-manifest.json").is_file():
+            print(f"   the seed is of another translation chain or incomplete: every shader is translated again for "
+                  f"{runtime_chain()}")
+        shutil.rmtree(seed, ignore_errors=True)   # a stopped run's, or another chain's
+        try:
+            run([py, "scripts/prepare_odyssey_shader_seed.py", "--output", seed], env=env)
+        except subprocess.CalledProcessError:
+            # The shared tool can fail in its last step after translating everything (seen 22 October); publish the
+            # translated partial seed and finish it, as prepare_odyssey_shader_seed.py --salvage does.
+            print("   the seed's last step failed; salvaging the translated shaders")
+            run([py, "scripts/prepare_odyssey_shader_seed.py", "--output", seed, "--salvage"], env=env)
+        run([py, "scripts/prepare_odyssey_shader_seed.py", "--output", seed, "--rules"], env=env)
+    # Without these the runtime compiles every Metal library from source the first time a scene shows it: about 11 s
+    # for the ~70 new shaders at the end of the Sand Kingdom arrival cutscene (24 October, an app built by this
+    # script before this step existed). package_native_app.py puts them in the app. Already compiled ones are kept.
+    try:
+        run([py, "scripts/precompile_cached_shaders.py", "--cache", seed, "--jobs", min(max(jobs, 1), 8)],
+            env={"ODYSSEY_WORK": str(work), "DEVELOPER_DIR": developer_dir})
+    except subprocess.CalledProcessError:
+        print("   some Metal libraries were not precompiled (see build/shader-libs/compile-failures.log, or install "
+              "Xcode's Metal Toolchain); the game compiles those on first use")
 
 
 def step(n, title):
@@ -48,6 +132,25 @@ def run(cmd, env=None, cwd=GAME_DIR):
     subprocess.run([str(c) for c in cmd], check=True, cwd=cwd, env={**os.environ, **(env or {})})
 
 
+def spirv_cross(work):
+    """Step 6's spirv-cross: the release's (tools/prebuilt.py: build_app.build_spirv_cross, the same commit, sources and
+    flags as the Makefile's rules; user 2026-11-22: a player compiles nothing), True, and make gets
+    PREBUILT_SPIRV_CROSS=1; else SPIRV-Cross's pinned sources in work/src, False. The Launcher's update (build.py) takes
+    it too: it ran make alone, and a work folder whose full build placed the release's program has no sources (2026-12-14,
+    a player's update: "No rule to make target .../spirv-cross/obj/main.cpp.o")."""
+    if sys.path[:1] != [str(GAME_DIR.parents[1])]:   # the repository's tools package before any other "tools", once
+        sys.path.insert(0, str(GAME_DIR.parents[1]))
+    import tools.prebuilt as prebuilt
+    if prebuilt.keep_placed(GAME_DIR.parents[1], "spirv-cross", work / "build/spirv-cross/spirv-cross"):
+        return True
+    prebuilt.compiler_needed("SPIRV-Cross")
+    src = work / "src/SPIRV-Cross"
+    if not (src / ".git").is_dir():
+        run(["git", "clone", "--quiet", SPIRV_CROSS[0], src])
+    run(["git", "-C", src, "checkout", "--quiet", SPIRV_CROSS[1]])
+    return False
+
+
 def link(path: Path, target: str):
     if path.is_symlink() or path.exists():
         return
@@ -55,7 +158,7 @@ def link(path: Path, target: str):
     os.symlink(target, path)
 
 
-def preflight(args, py):
+def preflight(args, py, card):
     problems = []
     if sys.platform != "darwin" or os.uname().machine != "arm64":
         problems.append("an Apple silicon Mac is required")
@@ -74,13 +177,14 @@ def preflight(args, py):
         # tools have both. Without Xcode's metal compiler precompile_cached_shaders.py fails
         # and the game compiles those libraries on first use (step 7 already allows that).
         if not Path(args.developer_dir, "usr/bin/clang").exists():   # the developer dir's own clang, as make uses it
-            problems.append(f"Xcode or the command line tools not found at {args.developer_dir} (--developer-dir)")
+            problems.append(f"Xcode or the command line tools not found at {args.developer_dir} (--developer-dir): "
+                            "install the command line tools (xcode-select --install) or Xcode")
     for path in (args.game, args.keys):
         if not path.is_file():
             problems.append(f"{path} not found")
     fonts = args.work / "extracted/firmware/shared-fonts"
     has_shared_fonts = len(list(fonts.glob("*.bfttf"))) >= 6
-    if args.game.suffix.lower() == ".nsp" and not args.firmware and not has_shared_fonts:
+    if card.suffix.lower() == ".nsp" and not args.firmware and not has_shared_fonts:
         problems.append("an NSP carries no system fonts: provide six shared-font BFTTF files or pass --firmware")
     # About 12 GB in all; the merged RomFS (5.6 GB) is most of it, so a resumed build needs less.
     need = 5 if (args.work / "extracted/local/romfs/index.json").is_file() else 12
@@ -95,11 +199,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--game", type=Path, required=True, help="your Odyssey XCI or NSP holding the base game and update 1.3.0 or 1.4.1")
     p.add_argument("--update", type=Path, help="the update NSP, when --game is the base NSP alone: both are joined into "
-                   "<work>/input/odyssey.nsp first (scripts/merge_nsp.py)")
+                   "<work>/input/joined.nsp first (scripts/merge_nsp.py)")
     p.add_argument("--keys", type=Path, required=True, help="prod.keys dumped from your own Switch")
     p.add_argument("--work", type=Path, default=GAME_DIR / "Odyssey_build", help="build folder (default Odyssey_build)")
     p.add_argument("--firmware", type=Path, help="unpacked firmware NCA directory, for the system fonts of an NSP build")
-    p.add_argument("--developer-dir", default="/Applications/Xcode.app/Contents/Developer")
+    p.add_argument("--developer-dir", default=developer_dir(),
+                   help="the developer folder make and the compilers use (default: DEVELOPER_DIR, else Xcode's when it is "
+                        "installed, else what xcode-select names, as the command line tools)")
     p.add_argument("--skip-seed", action="store_true", help="leave out the whole-game shader seed (more first-play stutter)")
     p.add_argument("--render-res", default="2560x1440",
                    help="the largest docked 3D scene key 3 goes up to (default 2560x1440; the game starts at the shipped "
@@ -108,16 +214,19 @@ def main():
     args = p.parse_args()
     args.game, args.keys, args.work = args.game.resolve(), args.keys.resolve(), args.work.resolve()
     py = sys.executable
+    card = args.game   # its system-update partition holds the system fonts (step 3); the joined NSP has none
     if args.update:
         if not args.update.is_file():
             raise SystemExit(f"cannot build:\n - {args.update} not found")
-        merged = args.work / "input/odyssey.nsp"
+        # joined.nsp: odyssey.nsp, its name until 2026-12-25, may hold two updates (merge_nsp.py), and a retry took it as it was
+        merged = args.work / "input/joined.nsp"
+        merged.with_name("odyssey.nsp").unlink(missing_ok=True)
         if not merged.is_file() or merged.stat().st_mtime < max(args.game.stat().st_mtime, args.update.stat().st_mtime):
             t = step(0, "Join the base and update NSPs")
-            run([py, "scripts/merge_nsp.py", args.game, args.update.resolve(), "--output", merged])
+            run([py, "scripts/merge_nsp.py", args.game, args.update.resolve(), "--output", merged, "--keys", args.keys])
             done(t)
         args.game = merged
-    preflight(args, py)
+    preflight(args, py, card)
     work, ext = args.work, args.work / "extracted"
     work.mkdir(parents=True, exist_ok=True)
     keyargs = ["--keys", args.keys]
@@ -154,7 +263,7 @@ def main():
     if len(list(fonts.glob("*.bfttf"))) >= 6:
         print("   fonts already extracted")
     else:
-        source = ["--firmware", args.firmware] if args.firmware else ["--xci", args.game]
+        source = ["--firmware", args.firmware] if args.firmware else ["--xci", card]
         try:
             run([py, GAME_DIR / "third_party/totk-scripts/extract_shared_fonts.py", *keyargs, *source, "--output", fonts,
                  "--inventory", work / "analysis/firmware-inventory.json"])
@@ -183,17 +292,7 @@ def main():
     done(t)
 
     t = step(6, "Shader tools and the runtime")
-    # the release's spirv-cross (tools/prebuilt.py: build_app.build_spirv_cross, the same commit, sources and flags as
-    # the Makefile's rules; user 2026-11-22: a player compiles nothing): no sources fetched, PREBUILT_SPIRV_CROSS=1
-    sys.path.insert(0, str(GAME_DIR.parents[1]))
-    import tools.prebuilt as prebuilt
-    placed = prebuilt.keep_placed(GAME_DIR.parents[1], "spirv-cross", work / "build/spirv-cross/spirv-cross")
-    if not placed:
-        prebuilt.compiler_needed("SPIRV-Cross")
-        src = work / "src/SPIRV-Cross"
-        if not (src / ".git").is_dir():
-            run(["git", "clone", "--quiet", SPIRV_CROSS[0], src])
-        run(["git", "-C", src, "checkout", "--quiet", SPIRV_CROSS[1]])
+    placed = spirv_cross(work)
     # make cannot handle spaces in target paths: the work folder goes in relative to games/odyssey (the checkout itself
     # may sit in a folder with a space), and a work folder with a space through make_path's link without one.
     make_work = os.path.relpath(make_path(work, "odyssey"), GAME_DIR)
@@ -201,32 +300,8 @@ def main():
         env={"DEVELOPER_DIR": args.developer_dir})
     done(t)
 
-    seed = work / "build/shader-seed"
     t = step(7, "Whole-game shader seed")
-    if args.skip_seed:
-        print("   skipped (--skip-seed)")
-    elif (seed / "seed-manifest.json").is_file():
-        print("   seed already prepared")
-    else:
-        env = {"ODYSSEY_WORK": str(work)}
-        try:
-            run([py, "scripts/prepare_odyssey_shader_seed.py", "--output", seed], env=env)
-        except subprocess.CalledProcessError:
-            # The shared tool can fail in its last step after translating everything (seen 22 October); publish the
-            # translated partial seed and finish it, as prepare_odyssey_shader_seed.py --salvage does.
-            print("   the seed's last step failed; salvaging the translated shaders")
-            run([py, "scripts/prepare_odyssey_shader_seed.py", "--output", seed, "--salvage"], env=env)
-        run([py, "scripts/prepare_odyssey_shader_seed.py", "--output", seed, "--rules"], env=env)
-    if not args.skip_seed and (seed / "seed-manifest.json").is_file():
-        # Without these the runtime compiles every Metal library from source the first time a scene shows it: about 11 s
-        # for the ~70 new shaders at the end of the Sand Kingdom arrival cutscene (24 October, an app built by this
-        # script before this step existed). package_native_app.py puts them in the app. Already compiled ones are kept.
-        try:
-            run([py, "scripts/precompile_cached_shaders.py", "--cache", seed, "--jobs", min(max(args.jobs, 1), 8)],
-                env={"ODYSSEY_WORK": str(work), "DEVELOPER_DIR": args.developer_dir})
-        except subprocess.CalledProcessError:
-            print("   some Metal libraries were not precompiled (see build/shader-libs/compile-failures.log, or install "
-                  "Xcode's Metal Toolchain); the game compiles those on first use")
+    shader_seed(py, work, args.jobs, args.developer_dir, skip=args.skip_seed)
     done(t)
 
     t = step(8, "Package the app")

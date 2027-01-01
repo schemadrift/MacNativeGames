@@ -8,7 +8,7 @@ here never affect another game and nothing here reads `games/totk`.
 **It is playable**: title screen, menus, the intro movie and the game run with picture, sound, controller and saves,
 stable over long sessions (tested on an M3 Max with macOS 26.4). Known gaps are listed below.
 
-You must own the game: use your own game files and the `prod.keys` dumped from your own Switch. Nothing from the game
+You must own the game: use your own game files and your own keys file. Nothing from the game
 is in this repository; the generated folders (`extracted/`, `rewritten/`, `build/`, `work/`) are ignored by git.
 
 ## Inputs
@@ -25,7 +25,7 @@ Needs macOS 26 on Apple silicon, the Xcode command line tools and Python 3.14 ([
 **One command** (what MNG Launcher runs; every step in a copy of this folder in the work folder, nothing written here):
 
 ```sh
-python3.14 games/lm3/build.py "<base>.xci" -k prod.keys --update "<update 1.2.0>.nsp" [--work <folder>] [-o "<app>"]
+python3.14 games/lm3/build.py "<base>.xci" -k my-keys --update "<update 1.2.0>.nsp" [--work <folder>] [-o "<app>"]
 # from an NSP: add --firmware <unpacked firmware NCA folder> or --shared-fonts <fonts folder>
 ```
 
@@ -38,9 +38,9 @@ rebuild reuses every verified step of the same work folder.
 
 ```sh
 python3.14 -m venv .venv && .venv/bin/pip install -r requirements.txt   # requirements-dev.txt adds unicorn (verify-rewrites)
-make extract ROM="<base>.xci" UPDATE="<update 1.2.0>.nsp" KEYS=prod.keys   # code, RomFS, shared fonts (builds hactool)
+make extract ROM="<base>.xci" UPDATE="<update 1.2.0>.nsp" KEYS=my-keys   # code, RomFS, shared fonts (builds hactool)
 make rewrite                                                              # the four code modules for Apple silicon
-make app ROM="<base>.xci" KEYS=prod.keys                                  # Luigi's Mansion 3.app
+make app ROM="<base>.xci" KEYS=my-keys                                  # Luigi's Mansion 3.app
 open "Luigi's Mansion 3.app"
 ```
 
@@ -62,11 +62,25 @@ stutter the first time.
 `~/Library/Application Support/MacNativeGames/LM3/cheats.txt` (or at `build/cheats.txt` before `make app`) and the app
 gets a Cheats menu; nothing is downloaded.
 
+## Settings
+
+Key 1 (or Command-, or L3 + R3 on a controller) opens the settings panel the Zelda games have (`shared/runtime/settings_panel.h`,
+this game's rows in `runtime/settings_game.h`): overlay, FPS graph, resolution, aspect ratio (16:9, 16:10, 21:9; 1.4.0
+only: the camera frames that shape, `runtime/aspect_patch.h`), window mode, vertical sync, frame limit and MetalFX frame
+generation; controller type, rumble and DSU; MetalFX upscaling; key bindings for the keyboard, mouse and controller; the
+frame-rate board and screenshot sharing (both off by default). The screenshot key is P. Key 5 opens the cheat panel when
+there are cheats.
+
 ## What differs from Tears of the Kingdom
 
 - **SDK 7.3.2**: an older `nn::init` start sequence, rtld global symbol binding, and its own services (audout, the
   movie library) in `runtime/`.
-- **No game patches**: the game runs unmodified, at its own 30 FPS and with its own dynamic resolution. Render targets
+- **Frame rate**: the game sleeps up to a 33.3 ms target each frame (30 FPS). On 1.4.0 that target follows the settings
+  panel's frame limit (30 by default; 60, 120, or off: the display's rate with vsync), see `runtime/game_patches.c`; game
+  time advances by the measured frame time, so the game keeps its speed.
+- **Few game patches**: the frame-rate target and the picture shape (1.4.0) only. Its dynamic resolution reads GPU timestamps
+  that advance by each submission's GPU working time (`LM3_GPU_CLOCK`, see `nvn_mtl.m`; `fixed` stands them still, which
+  keeps 1920x1080 by giving the game no GPU time to measure). Render targets
   the game re-initializes at a new size without finalizing the old ones are released by the graphics layer, so the GPU
   memory stays flat.
 - **Movies**: VP9 decoded on the host with libvpx into the game's NVN texture (`runtime/movie_host.c`).
@@ -80,7 +94,5 @@ gets a Cheats menu; nothing is downloaded.
 ## Known gaps
 
 - Triangle fans (primitive type 6) are not drawn yet, and primitive restart uses Metal's all-ones index only.
-- One texture-to-texture copy shape (1920x1080 to 160x90) is not implemented.
-- The app has no settings window yet (window size, full screen, frame rate).
-- The dynamic resolution never settles: it sweeps between 1920x1080 and 1600x900, so the picture's sharpness varies.
-- Only version 1.2.0 is supported.
+- The interface (hearts, money, menus) is stretched with the picture at 16:10 and 21:9.
+- Versions 1.2.0 (default) and 1.4.0 (`make app LM3_VERSION=1.4.0`); the DLC are not loaded.

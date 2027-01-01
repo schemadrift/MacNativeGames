@@ -264,6 +264,8 @@ static int input_game_command(char *line) {
     unsigned code = 0;
     if (sscanf(line, "settings %d %n", &page, &used) == 1 && used && !line[used]) {   /* "settings <page>": the panel on that page, -1 closed (tests) */
         fprintf(stderr, "[totk-input] file: settings page %d\n", page); runtime_settings_page(page);
+    } else if (sscanf(line, "settings press %d %n", &page, &used) == 1 && used && !line[used]) {   /* "settings press <n>": the open page's target n pressed (tests; the 模型选择 page's 一键安装, 2026-12-07) */
+        fprintf(stderr, "[totk-input] file: settings press %d\n", page); runtime_settings_press(page);
 #if defined(GAME_DKB) || defined(GAME_POKOPIA)
     } else if (!strncmp(line,"resolution ",11)) {
         unsigned w,h;int n=0;
@@ -383,16 +385,23 @@ static int input_game_command(char *line) {
     return 1;
 }
 /* "flag <name> <v>": this game's own (the input trace, the resolution rows, the frame lock) before the shared ones. */
+#if defined(GAME_OOT) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#include "oot_model_select.h"   /* flag model_pick: the 模型选择 page's swap, from the input file (tests) */
+#endif
 static int input_game_flag(const char *name, int v) {
     if (!strcmp(name,"input_trace")) input_trace_set(v);
 #if defined(GAME_OOT) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
     else if (!strcmp(name,"oot_internal_res")) { extern void runtime_oot_internal_res_set(int); runtime_oot_internal_res_set(v); }   /* what the settings panel's resolution row does */
     else if (!strcmp(name,"oot_scale")) { extern void runtime_oot_scale_set(float); runtime_oot_scale_set((float)v / 10000.0f); }   /* render scale * 10000, at once */
     else if (!strcmp(name,"oot_canvas")) { extern void runtime_oot_canvas_set(int,int); runtime_oot_canvas_set(v,1); }   /* what the settings panel's resolution row does */
+    else if (!strcmp(name,"oot_upscale")) { extern void settings_oot_pick_test(int); settings_oot_pick_test(v); }   /* what the panel's Resolution and Upscale to rows do: render 0-4 * 10 + target 0 the window, 1 off, 2-5 720p-4K */
     else if (!strcmp(name,"vr_canvas")) { extern void runtime_oot_vr_canvas(unsigned,unsigned); runtime_oot_vr_canvas((unsigned)v/10000,(unsigned)v%10000); }   /* diagnostic: VR's canvas, width*10000+height */
     else if (!strcmp(name,"oot_output")) { extern void runtime_oot_output_size_set(unsigned,unsigned); runtime_oot_output_size_set((unsigned)v/10000,(unsigned)v%10000); }   /* width*10000+height; 0 = the game's */
     else if (!strcmp(name,"oot_profile")) { extern void runtime_operation_mode_choose(int,int); runtime_operation_mode_choose(!v,1); }   /* what the settings panel's quality profile row does: 0 docked, 1 handheld */
     else if (!strcmp(name,"oot_opmode")) { extern void runtime_operation_mode_report(int); runtime_operation_mode_report(v); }
+    else if (!strcmp(name,"model_pick")) {   /* what the 模型选择 page does (oot_model_select.h): be OoT Character Select's character v */
+        if (oot_model_pick(v)) fprintf(stderr, "[model] character %d not picked: OoT Character Select's code is not merged into this app\n", v);
+    }
 #endif
     else if (!strcmp(name,"yield_backoff")) { extern void runtime_yield_backoff_set(int,int); runtime_yield_backoff_set(v,-1); }   /* µs a polling thread sleeps at most (0 = off; threads.c yield_backoff_ns) */
     else if (!strcmp(name,"vr_noturn") || !strcmp(name,"vr_fovdeg") || !strcmp(name,"vr_lodk") || !strcmp(name,"vr_blade_kind") || !strcmp(name,"vr_blade_suspend")) { extern void runtime_oot_vr_debug(const char *, int) __attribute__((weak)); if (runtime_oot_vr_debug) runtime_oot_vr_debug(name, v); }   /* oot_vr.h diagnostics */

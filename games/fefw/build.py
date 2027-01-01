@@ -15,6 +15,8 @@ GAME = Path(__file__).resolve().parent
 if str(GAME.parents[1]) not in sys.path:
     sys.path.append(str(GAME.parents[1]))
 from tools.port_app.make_path import make_path  # noqa: E402
+from tools import app_info, work_env  # noqa: E402
+from tools.port_app import adapter  # noqa: E402  a step that fails names its log (run_logged, run_to_log)
 
 VERSION = 'fefw'
 TITLE = '04007EF01F8AE000'
@@ -94,6 +96,16 @@ def prebuilt_runtime(work):
     return all(prebuilt.keep_placed(GAME.parents[1], name, work / 'build' / made) for name, made in prebuilt.FEFW_PROGRAMS.items())
 
 
+def step_runner(work, env, tree):
+    """run(cmd, name[, cwd]): one step of the build, its whole output in <work>/logs/<name>.log. A failure is a ValueError
+    naming the step and its log (tools/port_app/adapter.run_logged), as games/oot/build.py step_runner: build_app.py and
+    update_runtime.py print it as the ERROR line and MNG Launcher sends that log with the error report."""
+    def run(cmd, name, cwd=tree):
+        print(name, flush=True)
+        adapter.run_logged(cmd, work, name, env=env, cwd=cwd)
+    return run
+
+
 def build_runtime(work, log, jobs, env):
     """Build fefw-native and pool-sources-list into work/build; rebuild with -B when source content changed."""
     stamp = work / 'build' / RUNTIME_STAMP
@@ -109,8 +121,7 @@ def build_runtime(work, log, jobs, env):
     if old != digest:
         cmd.append('-B')
         print('runtime: built anew, ' + ('its sources differ from the last build' if old else 'no record of the sources it was built from'), flush=True)
-    with Path(log).open('w') as f:
-        subprocess.run(cmd, cwd=work, stdout=f, stderr=subprocess.STDOUT, check=True, env=env)
+    adapter.run_to_log(cmd, log, Path(log).stem, env=env, cwd=work)   # a failure names the log (step_runner)
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.write_text(digest + '\n')
 
@@ -221,10 +232,8 @@ def resolve_lists(tree, folder, logs, shared=None, mode='full'):
     for path in (title, manifest):
         path.unlink(missing_ok=True)
     log = Path(logs) / 'shader-list-resolve.log'
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open('w') as f:
-        subprocess.run([sys.executable, '-I', '-B', GAME / 'scripts/shader_list.py', 'resolve', seed, shared, manifest, title],
-                       cwd=GAME, stdout=f, stderr=subprocess.STDOUT, check=True)
+    adapter.run_to_log([sys.executable, '-I', '-B', GAME / 'scripts/shader_list.py', 'resolve', seed, shared, manifest, title],
+                       log, 'shader-list-resolve', cwd=GAME)
     for path in (title, manifest):
         if not path.is_file():
             raise ValueError(f'the shader list resolve wrote no {path}; see {log}')
@@ -472,7 +481,8 @@ def render_indexed(index_ids):
 def missing_compute_message(missing, arch, log):
     return (f"{len(missing)} compute pipeline{'s' if len(missing) != 1 else ''} could not be built on this Mac ({arch}): "
             + ', '.join(missing[:10]) + (' …' if len(missing) > 10 else '')
-            + f". The Metal compiler failed on {'them' if len(missing) != 1 else 'it'}; the reason is in {log}.")
+            + f"; the reason is in {log}. The game is packaged without {'them' if len(missing) != 1 else 'it'} and tries again "
+            'while it plays; what still does not build is left out of the picture.')
 
 
 def compute_pipeline_archive(work, tree, lists, mode='full'):
@@ -505,12 +515,23 @@ def compute_pipeline_archive(work, tree, lists, mode='full'):
         tool = subprocess.run([work / 'build/fefw-native', tree / 'rewritten/fefw', 'pipeline-archive', plan, *lists],
                               cwd=tree, env=env, stdout=f, stderr=subprocess.STDOUT)
     reports = [json.loads(line) for line in log.read_text().splitlines() if line.startswith('{"render":')]
+    if not reports and tool.returncode < 0:   # ended by macOS or somebody (games/oot/build.py, report 2202): packaged without
+        print(f"[RED] the pipeline archive tool was ended by signal {-tool.returncode}: the game's first start makes the pipelines "
+              f'instead; see {log}', flush=True)
+        return None
     if not reports:
         raise ValueError(f'pipeline archive exit {tool.returncode} without a completion report; see {log}')
     report = reports[-1]
     check_archive_libraries(report, libraries)
-    if report['write_failed'] or report['compute'] + report['kept'] < len(rows) or (report['failed'] and not lists):
-        raise ValueError('incomplete pipeline archive: ' + str(report))
+    # Not every pipeline has to be there (2026-12-25; as Tears of the Kingdom's archive, build_app.py mac_pipelines): the
+    # game builds a missing one when it needs it. A file Metal did not write (6 reports, M1 and M2) or a compute shader its
+    # compiler dies on (7 reports, all M5 with macOS 26; the same shaders compile with macOS 27's compiler) used to throw
+    # away an hour or more of finished pipelines and leave the player without the game.
+    if not any(report.get(k) for k in ('render', 'compute', 'mesh', 'kept')):
+        raise ValueError('the pipeline archive tool made none: ' + str(report))
+    if report['write_failed']:
+        print(f"[RED] {report['write_failed']} archive files were not written, the game makes those pipelines itself; "
+              f"see {log}", flush=True)
     if report['failed']:
         print(f"[RED] {report['failed']} listed pipelines were not built; see {log}", flush=True)
     target = tree / f'build/pipelines{suffix}'
@@ -524,7 +545,7 @@ def compute_pipeline_archive(work, tree, lists, mode='full'):
     actual = {line.split('\t')[0] for line in index.read_text().splitlines()} if index.exists() else set()
     missing = missing_compute(rows, actual)
     if missing:
-        raise ValueError(missing_compute_message(missing, report['arch'], log))
+        print('[RED] ' + missing_compute_message(missing, report['arch'], log), flush=True)
     # Every listed render pipeline must land, as every compute one does (user 2026-12-04: the archive is the whole point
     # of building at packaging time). None of them landing means the lists and the archive's key recipe disagree - the
     # app would compile all of them in play and the packaging would say nothing. Fewer than listed is named, not fatal:
@@ -631,9 +652,7 @@ def package_app(work, tree, out, game_data_mode='app', game_data_folder=None, sh
     prepared = shader_bundle(tree, shader_record, mode) if shader_record else None
     piped = pipeline_bundle(tree, pipelines, suffix) if pipelines else None
     took('shader data and pipeline bundles')
-    temporary = out.with_name('.' + out.name + '.ready')
-    if temporary.exists():
-        raise ValueError('unfinished App staging directory exists; left untouched: ' + str(temporary))
+    temporary = build_helpers().new_app_staging(out)
     mac = temporary / 'Contents/MacOS'
     res = temporary / 'Contents/Resources'
     data = res / 'totk'
@@ -714,14 +733,17 @@ def package_app(work, tree, out, game_data_mode='app', game_data_folder=None, sh
     if commit:
         info['MNGSourceCommit'] = commit
     build_app.record_launcher_version(info)
-    (temporary / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+    (temporary / 'Contents/Info.plist').write_bytes(app_info.dumps(info))
     (temporary / 'Contents/PkgInfo').write_bytes(b'APPL????')
     build_app.sign_app(temporary, work / 'logs')
     took('signed')
     while app_running(out):
         time.sleep(5)
-    build_app.install_app(temporary, out)
+    replaced = []   # deleted only once the new App passes its check, as Tears of the Kingdom's (build_app.check_installed)
+    build_app.install_app(temporary, out, remove=replaced.append)
     took('installed, its seal checked')
+    build_app.check_installed(out, work / 'logs', replaced)
+    took('started once to check it, so macOS has read it')
     if str(GAME) not in sys.path:
         sys.path.insert(0, str(GAME))
     from work_prune import prune
@@ -751,15 +773,24 @@ def seed_context_matches(tree, metadata):
     return False
 
 
-def update_blocker(work, mode='full', remake=False):
+def update_blocker(work, mode='full', remake=False, app=None):
     work = Path(work)
     tree = work / 'fefw'
     seed, libraries, _ = shader_dirs(tree, 'title' if mode == 'title' else 'full')
     manifest = seed / 'seed-manifest.json'
     shaders = () if mode == 'title' or remake else (manifest, libraries / 'libraries-manifest.json')
-    for needed in (*shaders, tree / 'extracted/fefw/romfs/index.json', tree / 'rewritten/fefw'):
+    # what the update reads later on, one by one (games/oot/build.py update_blocker)
+    modules = json.loads((GAME / 'assets/expected-v131072.json').read_text())['rewritten_sha256']
+    kept = [tree / 'build/shader-map.tsv', *(tree / 'extracted/fefw/elf' / n.replace('.patched.bin', '.elf') for n in modules),
+            *(tree / 'rewritten/fefw' / n for n in modules),
+            *(tree / 'rewritten/fefw' / n.replace('.patched.bin', '.fixups.tsv') for n in modules)]
+    for needed in (*shaders, tree / 'extracted/fefw/romfs/index.json', tree / 'rewritten/fefw', *kept):
         if not needed.exists():
             return f'{needed} is missing: run the full build once with this work folder'
+    if app:   # the app's own game data stands in for a work folder's that is gone
+        why = build_helpers().image_blocker(tree, 'fefw', app)
+        if why:
+            return why
     if mode != 'title' and not remake:
         try:
             metadata = json.loads(manifest.read_text())
@@ -784,7 +815,7 @@ def update_runtime(app, work=None, remake=False, shared=None):
     mode = shader_mode(app)
     if mode == 'none':
         mode = 'full'
-    blocker = update_blocker(work, mode, remake=remake)
+    blocker = update_blocker(work, mode, remake=remake, app=app)
     if blocker:
         raise ValueError(blocker)
     if remake and mode != 'title':
@@ -796,6 +827,7 @@ def update_runtime(app, work=None, remake=False, shared=None):
             told = True
         time.sleep(5)
     start = time.monotonic()
+    build_helpers().restore_image(tree, 'fefw', app)
     sync_tree(GAME, tree)
     logs = work / 'logs'
     logs.mkdir(exist_ok=True)
@@ -803,10 +835,7 @@ def update_runtime(app, work=None, remake=False, shared=None):
     env = dict(os.environ, DM_RULESET='native', DM_PRIVATE_GATES='0')
     build_runtime(work, logs / 'native-runtime.log', os.cpu_count() or 4, env)
 
-    def run(cmd, name, cwd=tree):
-        print(name, flush=True)
-        with (logs / (name + '.log')).open('w') as f:
-            subprocess.run([str(x) for x in cmd], cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT, check=True)
+    run = step_runner(work, env, tree)
 
     install_translator(tree)
     shader_steps(work, tree, logs, run, shared=shared, mode=mode)
@@ -820,6 +849,8 @@ def update_shaders(app, listfile, work=None):
     work = Path(work).expanduser().resolve() if work else build_helpers().recorded_work_folder(app, f'{EXECUTABLE}_build')[0]
     tree = work / 'fefw'
     manifest = shader_dirs(tree, shader_mode(app))[0] / 'seed-manifest.json'
+    if not manifest.exists():
+        manifest = build_helpers().app_seed_manifest(app) or manifest   # the app says it too (site reports 1970, 1971)
     for needed in (manifest, tree / 'extracted/fefw/romfs/index.json', work / 'build/fefw-native'):
         if not needed.exists():
             raise ValueError(f'{needed} is missing: the work folder cannot translate shaders (a full build makes it)')
@@ -837,10 +868,7 @@ def update_shaders(app, listfile, work=None):
     logs.mkdir(exist_ok=True)
     env = dict(os.environ, DM_RULESET='native', DM_PRIVATE_GATES='0')
 
-    def run(cmd, name, cwd=tree):
-        print(name, flush=True)
-        with (logs / (name + '.log')).open('w') as f:
-            subprocess.run([str(x) for x in cmd], cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT, check=True)
+    run = step_runner(work, env, tree)
 
     install_translator(tree)
     shader_steps(work, tree, logs, run, shared=listfile)
@@ -947,14 +975,11 @@ def build(args, source):
     sync_tree(GAME, tree)
     env = dict(os.environ, DM_RULESET='native', DM_PRIVATE_GATES='0')
 
-    def run(cmd, name, cwd=tree):
-        print(name, flush=True)
-        with (logs / (name + '.log')).open('w') as f:
-            subprocess.run([str(x) for x in cmd], cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT, check=True)
+    run = step_runner(work, env, tree)
 
     py = work / 'venv/bin/python'
-    if not py.exists():
-        run([sys.executable, '-m', 'venv', work / 'venv'], 'python-environment', work)
+    if not work_env.usable(work / 'venv'):
+        run([sys.executable, '-m', 'venv', '--clear', work / 'venv'], 'python-environment', work)
     dependencies = subprocess.run([py, '-c', 'import cryptography,lz4.block,capstone,zbic'], capture_output=True)
     if dependencies.returncode:
         run([py, '-m', 'pip', 'install', '-r', GAME / 'requirements.txt'], 'python-dependencies', work)
@@ -990,7 +1015,7 @@ def build(args, source):
                          '--romfs-output', romfs], 'import-adopted-romfs')
                     print(f'RomFS: taken from the game library ({library}), verified and indexed without repacking', flush=True)
                     adopted = True
-                except subprocess.CalledProcessError as e:
+                except ValueError as e:
                     print(f'RomFS: could not adopt {library} ({e}); packing from source', flush=True)
                     shutil.rmtree(extracted, ignore_errors=True)
             if not adopted:
@@ -1013,7 +1038,7 @@ def build(args, source):
         want = expected['rewritten_sha256'][target.name]
         if not target.exists() or sha(target) != want:
             run([py, 'third_party/d2r/patch_nso.py', exefs / name, rewritten, name], 'rewrite-' + name)
-        run([py, 'third_party/d2r/structck.py', rewritten, name, exefs / name], 'verify-rewrite-' + name)
+        run(build_helpers().with_objdump([py, 'third_party/d2r/structck.py', rewritten, name, exefs / name]), 'verify-rewrite-' + name)
         if sha(target) != want:
             raise ValueError('rewrite differs from verified rules: ' + name)
 
@@ -1035,7 +1060,7 @@ def build(args, source):
     if icon_spec.is_file():
         try:
             run([py, 'scripts/extract_app_icon.py', '--original', icon_spec, '--output', 'build/AppIcon.icns'], 'app-icon')
-        except subprocess.CalledProcessError:
+        except ValueError:
             print('   no app icon, the app gets the default one (logs/app-icon.log says why)', flush=True)
     mode = shader_mode()
     if mode == 'none':

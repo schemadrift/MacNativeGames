@@ -30,7 +30,7 @@ BOTW_SCRIPT = Path(__file__).resolve().parents[2] / 'games/totk/scripts/make_bot
 
 
 def botw(version):
-    return version.startswith('botw')
+    return version.startswith('botw') or version == 'bw2'
 
 
 class BuildError(Exception):
@@ -44,7 +44,9 @@ def table_name(repo, app, version):
         return None
     manifest_tool, _ = mod_tools.tools(repo)
     index = manifest_tool.read_index(mod_tools.app_index(app, version))
-    return next(p for p in index if p.startswith('System/Resource/ResourceSizeTable.') and p.endswith('.rsizetable.zs'))
+    reads = mod_tools.PLATFORMS.get(version, ('', ''))[1]   # the Nintendo Switch 2 Edition: its own NVN2 table, the one
+    return next(p for p in index if p.startswith('System/Resource/ResourceSizeTable.') and p.endswith('.rsizetable.zs')
+                and reads in p)                             # the generator grows (make_button_icons.platform_of)
 
 
 def others(library):
@@ -97,6 +99,8 @@ def status(library, current):
 def build(repo, app, version, library, inputs, builder_dir, cancel=None, style='xbox'):
     """The made mod's folder (<library>/.icons-build, holding romfs/); BuildError with the step that failed. style: the
     Breath of the Wild icons, xbox or playstation (make_botw_button_icons.py --style)."""
+    if version == 'bw2':
+        raise BuildError('unsupported', 'button icon generation is not supported for bw2 yet')
     work = library.root / '.icons-build'
     shutil.rmtree(work, ignore_errors=True)
     romfs = work / 'romfs'

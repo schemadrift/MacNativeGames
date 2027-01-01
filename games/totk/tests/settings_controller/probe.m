@@ -59,7 +59,13 @@ int main(int argc,char **argv){@autoreleasepool{
  hidPad.buttons=1ull<<10;refresh_gamepads();CHECK(runtime_gamepad_settings_requested());hidPad.buttons=0;refresh_gamepads();
  runtime_gamepad_read(&out);runtime_gamepad_read(&out);
  atomic_store(&settingsButton,-1);load_settings_button();CHECK(runtime_gamepad_settings_button()==10);   /* the next start reads it */
- runtime_gamepad_settings_button_set(-1);
+ runtime_gamepad_settings_button_set(CONTROLLER_SETTINGS_NONE);
+ CHECK(runtime_gamepad_settings_button()==CONTROLLER_SETTINGS_NONE&&[[NSString stringWithContentsOfFile:saved encoding:NSUTF8StringEncoding error:nil] isEqualToString:@"none\n"]);
+ atomic_store(&settingsButton,-1);load_settings_button();CHECK(runtime_gamepad_settings_button()==CONTROLLER_SETTINGS_NONE);
+ hidPad.buttons=SETTINGS_CHORD;refresh_gamepads();CHECK(!runtime_gamepad_settings_requested());
+ runtime_gamepad_read(&out);CHECK(out.buttons==((1ull<<4)|(1ull<<5)));   /* disabled: L3 + R3 goes to the game */
+ hidPad.buttons=0;refresh_gamepads();runtime_gamepad_read(&out);
+ runtime_gamepad_settings_button_set(CONTROLLER_SETTINGS_CHORD);
  CHECK(runtime_gamepad_settings_button()==-1&&![NSFileManager.defaultManager fileExistsAtPath:saved]);
  hidPad.buttons=1ull<<10;refresh_gamepads();CHECK(!runtime_gamepad_settings_requested());runtime_gamepad_read(&out);CHECK(out.buttons);
  hidPad.buttons=0;refresh_gamepads();runtime_gamepad_read(&out);
@@ -74,6 +80,8 @@ int main(int argc,char **argv){@autoreleasepool{
  screenshotHold.since-=100000000ull;refresh_gamepads();CHECK(probeCaptures==1&&screenshotHold.fired);   /* 3.0 s */
  screenshotHold.since-=60000000000ull;refresh_gamepads();CHECK(probeCaptures==1);   /* still the same hold */
  hidPad.buttons=0;refresh_gamepads();CHECK(!screenshotHold.down);
+ atomic_store(&textCapture,1);hidPad.buttons=1ull<<16;refresh_gamepads();CHECK(probeCaptures==1&&!screenshotHold.down);   /* not while the panel owns the input */
+ atomic_store(&textCapture,0);hidPad.buttons=0;refresh_gamepads();
  hidPad.buttons=1ull<<16;refresh_gamepads();screenshotHold.since-=3000000000ull;refresh_gamepads();CHECK(probeCaptures==2);
  hidPad.buttons=0;refresh_gamepads();runtime_gamepad_read(&out);
  NSString *shotSaved=[@(argv[1]) stringByAppendingPathComponent:@"controller-screenshot.txt"];
@@ -95,27 +103,28 @@ int main(int argc,char **argv){@autoreleasepool{
  hidPad=(HIDPadState){0};runtime_gamepad_clear();
  settings_controller_tick(pad(0),NO,YES,0);settings_controller_tick(pad(SETTINGS_CHORD),YES,YES,0.1);CHECK(settingsOpen&&textCapture==1);
  CHECK(settingsPanel.controllerTargets.count==settingsPanel.rows.count+1&&settingsPanel.controllerTargets.lastObject==settingsPanel.homeButton);   /* every page: 访问主页 after the rows */
- /* The input page: a menu first (controller type) and switches after row 1 (the display page's switches went to the
-    effects page, 2026-10-30). */
+ /* The input page: the phone controller's switch, then a menu (controller type), and switches further down (the display
+    page's switches went to the effects page, 2026-10-30). */
  [settingsPanel selectPage:SETTINGS_PAGE_INPUT];CHECK(settingsPanel.controllerTargets.count==settingsPanel.rows.count+1);
  /* Replace row setters with test-local values; changes must use each row's original control action. */
  __block int choice=0,toggle=0;
- TOTKSettingRow *r=settingsPanel.rows[0];r.choices=@[@"Off",@"30",@"60"];r.values=@[@0,@30,@60];r.get=^int{return choice;};r.set=^(int v){choice=v;};
+ NSUInteger m=0;while(!settingsPanel.rows[m].choices)m++;
+ TOTKSettingRow *r=settingsPanel.rows[m];r.choices=@[@"Off",@"30",@"60"];r.values=@[@0,@30,@60];r.get=^int{return choice;};r.set=^(int v){choice=v;};
  NSPopUpButton *popup=(NSPopUpButton *)r.control;[popup removeAllItems];[popup addItemsWithTitles:r.choices];[r refresh];
- settingsPanel.rows[1].set=nil;settingsPanel.rows[1].control.enabled=NO;
- /* The first switch past row 1, found by kind: rows move when the panel gains one (PR #940's FPS graph). */
- NSUInteger sw=NSNotFound;for(NSUInteger i=2;i<settingsPanel.rows.count&&sw==NSNotFound;i++)if(!settingsPanel.rows[i].choices&&settingsPanel.rows[i].control.enabled)sw=i;
+ settingsPanel.rows[m+1].set=nil;settingsPanel.rows[m+1].control.enabled=NO;
+ /* The first switch past that, found by kind: rows move when the panel gains one (PR #940's FPS graph). */
+ NSUInteger sw=NSNotFound;for(NSUInteger i=m+2;i<settingsPanel.rows.count&&sw==NSNotFound;i++)if(!settingsPanel.rows[i].choices&&settingsPanel.rows[i].control.enabled)sw=i;
  CHECK(sw!=NSNotFound);
  TOTKSettingRow *s=settingsPanel.rows[sw];s.get=^int{return toggle;};s.set=^(int v){toggle=v;};
- settingsPanel.controllerIndex=0;[settingsPanel controllerHighlight];
+ settingsPanel.controllerIndex=(NSInteger)m;[settingsPanel controllerHighlight];
  [settingsPanel controllerPad:pad(1) time:0.2 active:YES];CHECK(choice==0); /* opening input must be released */
  for(NSView *v in settingsPanel.controllerTargets)CHECK(v.layer.borderWidth==0);   /* nothing highlighted before the controller moves */
- press(1ull<<14);CHECK(choice==0&&settingsPanel.controllerTargets[0].layer.borderWidth==2);   /* the first move only shows where it is */
+ press(1ull<<14);CHECK(choice==0&&settingsPanel.controllerTargets[m].layer.borderWidth==2);   /* the first move only shows where it is */
  press(1ull<<14);CHECK(choice==30);press(1ull<<12);CHECK(choice==0);
- press(1ull<<15);CHECK(settingsPanel.controllerIndex!=1&&settingsPanel.controllerIndex>1);
- settingsPanel.controllerIndex=sw;press(1ull<<14);CHECK(toggle==1);press(1ull<<14);CHECK(toggle==1);press(1ull<<12);CHECK(toggle==0);
+ press(1ull<<15);CHECK(settingsPanel.controllerIndex>(NSInteger)m+1);
+ settingsPanel.controllerIndex=(NSInteger)sw;press(1ull<<14);CHECK(toggle==1);press(1ull<<14);CHECK(toggle==1);press(1ull<<12);CHECK(toggle==0);
  for(int family=GAMEPAD_TYPE_XBOX;family<=GAMEPAD_TYPE_SWITCH;family++){
-  runtime_gamepad_type_set(family);settingsPanel.controllerIndex=sw;toggle=0;g_settings_controller_active=YES;
+  runtime_gamepad_type_set(family);settingsPanel.controllerIndex=(NSInteger)sw;toggle=0;g_settings_controller_active=YES;
   settingsPanel.rows[sw].get=^int{return toggle;};settingsPanel.rows[sw].set=^(int v){toggle=v;};
   press(family==GAMEPAD_TYPE_SWITCH?2:1);CHECK(toggle==1);
   press(family==GAMEPAD_TYPE_SWITCH?1:2);CHECK(!settingsOpen&&textCapture==2);

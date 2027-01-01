@@ -1,5 +1,8 @@
 /* Read-only game RomFS, backed by the player's fully IVFC-verified image. */
 #include "runtime.h"
+#include "handle_close.h"   /* the closes of RomFS files (PR #2564) */
+#include "image_steady.h"   /* a file that changes while it is hashed */
+#include "start_notice.h"   /* overlay_file_check; a mods folder that does not match its manifest, told to the player */
 #include "fefw_ui_lang.h"
 #include "game_data.h"
 #include "game_version.h"
@@ -73,6 +76,7 @@ static char mount_name[32];
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t read_calls,read_bytes,read_ns,read_prepare_ns,read_report_ns;
 static uint64_t handles[NH]; /* file index + 1; 0 is free */
+static uint64_t handle_last[NH],handle_closer[NH]; /* a free slot: the file index + 1 it last held and the thread that closed it (handle_close.h) */
 /* Overlays: files listed in a directory's manifest.tsv are served in place of the originals. Each line names a RomFS
    path, the overlay's size and SHA-256 and the original's SHA-256; a missing path, a size or hash mismatch or a changed
    original stops the start. The directories, in this order: the build's patches (scripts/make_romfs_patches.py;
@@ -179,9 +183,11 @@ static void verify_image(int fd,const char *dir) {
  if(proof_fd>=0){struct stat ps;int ok=fstat(proof_fd,&ps)==0&&S_ISREG(ps.st_mode)&&ps.st_size==sizeof(saved)&&read(proof_fd,&saved,sizeof(saved))==sizeof(saved);close(proof_fd);
   if(ok&&!force&&proof_equal(&saved,&want)){fprintf(stderr,"[totk] RomFS unchanged; reused full SHA256 verification record (%llu bytes)\n",(unsigned long long)want.size);runtime_boot_progress(TOTK_UI("游戏资源校验记录有效","Game data verification record is valid"),want.size,want.size);return;}}
  fprintf(stderr,"[totk] verifying local RomFS SHA256 (%llu bytes)%s\n",(unsigned long long)want.size,force?" [forced]":"");
- runtime_boot_progress(TOTK_UI("校验游戏资源","Verifying game data"),0,want.size);sha_fd(fd,ROMFS_IMAGE_SHA256,want.size,TOTK_UI("校验游戏资源","Verifying game data"));
- need(fstat(fd,&after)==0,"RomFS image stat after hash");
- RomfsProof finished=proof_for(&after);need(proof_equal(&want,&finished),"RomFS changed during verification");
+ for(int pass=1,steady=0;!steady;pass++){
+  runtime_boot_progress(TOTK_UI("校验游戏资源","Verifying game data"),0,want.size);sha_fd(fd,ROMFS_IMAGE_SHA256,want.size,TOTK_UI("校验游戏资源","Verifying game data"));
+  need(fstat(fd,&after)==0,"RomFS image stat after hash");
+  steady=image_steady("RomFS",&before,&after,pass);need(steady>=0,"RomFS changed during verification");
+  before=after;want=proof_for(&after);}
  if(snprintf(tmp,sizeof(tmp),"%s/.romfs-verified-v1.%ld.tmp",dir,(long)getpid())>=(int)sizeof(tmp))return;
  int out=open(tmp,O_WRONLY|O_CREAT|O_EXCL,0600);
  if(out>=0){ssize_t n=write(out,&want,sizeof(want));int ok=n==sizeof(want)&&fsync(out)==0;close(out);
@@ -191,7 +197,7 @@ static void sha_range(int fd,uint64_t offset,uint64_t size,const char *expected,
  size_t cap=size<(8u<<20)?(size_t)size:(8u<<20);CC_SHA256_CTX c;CC_SHA256_Init(&c);uint8_t *buffer=malloc(cap?cap:1);need(buffer!=NULL,"hash buffer");
  for(uint64_t done=0;done<size;){size_t chunk=size-done>cap?cap:(size_t)(size-done);ssize_t n=src_pread(fd,buffer,chunk,(off_t)(offset+done));need(n>0,"read hash input");CC_SHA256_Update(&c,buffer,(CC_LONG)n);done+=(uint64_t)n;}
  uint8_t d[32];char hex[65];CC_SHA256_Final(d,&c);free(buffer);for(unsigned i=0;i<32;i++)snprintf(hex+i*2,3,"%02x",d[i]);
- if(strcmp(hex,expected)){fprintf(stderr,"[totk] RomFS overlay: %s SHA-256 %s, manifest says %s\n",what,hex,expected);runtime_fail("RomFS overlay integrity mismatch");}
+ if(strcmp(hex,expected)){fprintf(stderr,"[totk] RomFS overlay: %s SHA-256 %s, manifest says %s\n",what,hex,expected);overlay_content_fail(what);}
 }
 static uint64_t lower(const char *name);
 static int path_ok(const char *p);
@@ -266,8 +272,8 @@ static void overlay_load(const char *dir,int required,int mods) {
   if(known&&add){fprintf(stderr,"[totk] RomFS overlay: %s/manifest.tsv adds %s, which the RomFS already has; give its original's SHA-256\n",dir,name);runtime_fail("RomFS overlay adds a file the RomFS already has");}
   size_t over=SIZE_MAX;if(mods&&known)for(size_t k=0;k<first;k++)if(overlays[k].index==i&&!strcmp(overlays[k].sha,orig)){over=k;break;}
   Entry e={0};if(known){e=entry(i);if(over==SIZE_MAX&&!trusted)sha_range(image_fd,e.offset,e.size,orig,"original");}else i=ADDED;
-  char file[8200];need(snprintf(file,sizeof(file),"%s/%s",dir,name)<(int)sizeof(file),"RomFS overlay file path");int fd=open(file,O_RDONLY|O_CLOEXEC);struct stat st;
-  need(fd>=0&&fstat(fd,&st)==0&&(uint64_t)st.st_size==size,"RomFS overlay file missing or wrong size");if(!trusted)sha_range(fd,0,size,sha,name);close(fd);
+  char file[8200];need(snprintf(file,sizeof(file),"%s/%s",dir,name)<(int)sizeof(file),"RomFS overlay file path");struct stat st;int fd=overlay_file_check(file,size,&st);
+  if(!trusted)sha_range(fd,0,size,sha,name);close(fd);
   if(!trusted)hashed+=(over==SIZE_MAX?e.size:0)+size;
   if(noverlay==overlay_cap){overlay_cap=overlay_cap?overlay_cap*2:16;overlays=realloc(overlays,overlay_cap*sizeof(*overlays));need(overlays!=NULL,"RomFS overlay table");}
   char *copy=strdup(file),*rel=strdup(name);need(copy&&rel,"RomFS overlay path copy");Overlay o={i,size,copy,st.st_dev,st.st_ino,st.st_mtimespec,rel,{0}};memcpy(o.sha,sha,65);
@@ -336,12 +342,12 @@ static void overlay_init(void) {
    runtime_fail("HeapDef overlay for this output / scene size missing (see the line above)");}
   overlay_load(d,1,0);}
  else if(texture){char d[4200];snprintf(d,sizeof d,"%s/heap-default",texture_pack_dir);overlay_load(d,1,0);}
- const char *mods=getenv("TOTK_ROMFS_MODS");if(mods&&*mods&&strcmp(mods,"0"))overlay_load(mods,0,1);
+ const char *mods=getenv("TOTK_ROMFS_MODS");if(mods&&*mods&&strcmp(mods,"0")){start_notice_mods(mods);overlay_load(mods,0,1);}
  added_init();
  if(noverlay)qsort(overlays,noverlay,sizeof(*overlays),overlay_order);
  for(size_t k=1;k<noverlay;k++)if(overlays[k].index==overlays[k-1].index){
-  fprintf(stderr,"[totk] RomFS overlay: %s and %s replace the same file %s\n",overlays[k-1].path,overlays[k].path,overlays[k].name);
-  runtime_fail("RomFS overlay: two overlays replace the same file (see the log; remove it from one of the manifests)");}
+  overlay_same_file_fail(overlays[k].name,overlays[k-1].path,overlays[k].path);}
+ start_notice_off();
 }
 void runtime_fs_init(void) {
  if(image_fd>=0)return;
@@ -373,24 +379,7 @@ void runtime_fs_init(void) {
 }
 static int path_ok(const char *p) {return romfs_path_valid_relative(p);}
 static const char *rom_path(const char *path) {
- const char *p=romfs_path_relative(mount_name,path);
- if(p)return p;
-#ifdef GAME_FEFW
- /* Fortune's Weave's Sound/Data/Dispos/ loader joins "Data/Dispos/" and the filename with "%s/%s",
-  * producing interior "//" (Contents:/Sound/Data/Dispos//data_sndDispos.elf.zst). Horizon's nn::fs
-  * normalizes repeated slashes; collapse them thread-locally while preserving traversal checks. */
- if(!*mount_name||!path)return NULL;
- size_t ml=strlen(mount_name);
- if(strncmp(path,mount_name,ml)||path[ml]!=':'||path[ml+1]!='/')return NULL;
- const char *s=path+ml+2;while(*s=='/')s++;
- static _Thread_local char norm[4096];
- size_t n=0;
- for(;*s;s++){if(*s=='/'&&n&&norm[n-1]=='/')continue;if(n+1>=sizeof norm)return NULL;norm[n++]=*s;}
- norm[n]=0;
- return romfs_path_valid_relative(norm)?norm:NULL;
-#else
- return NULL;
-#endif
+ return romfs_path_relative(mount_name,path);
 }
 static uint64_t lower(const char *name) {uint64_t lo=0,hi=file_count;while(lo<hi){uint64_t m=lo+(hi-lo)/2;if(strcmp(entry_name(entry(m)),name)<0)lo=m+1;else hi=m;}return lo;}
 static unsigned mount_rom(const char *name,void *cache,uint64_t size) {
@@ -428,7 +417,31 @@ unsigned runtime_romfs_read(uint64_t *out,uint64_t h,int64_t offset,void *buffer
  dm_guest_write_prepare(buffer,(size_t)n);
  uint64_t t0=profile?runtime_now_ns():0;
  if(fd==image_fd&&image_map){memcpy(buffer,image_map+base+(uint64_t)offset,(size_t)n);done=n;}
- else while(done<n){size_t chunk=(size_t)(n-done);if(chunk>8<<20)chunk=8<<20;ssize_t r=src_pread(fd,(uint8_t *)buffer+done,chunk,(off_t)(base+(uint64_t)offset+done));if(r<=0)runtime_fail("RomFS read failure");done+=(uint64_t)r;}
+ else while(done<n){
+  size_t chunk=(size_t)(n-done);if(chunk>8<<20)chunk=8<<20;
+  uint8_t *dst=(uint8_t *)buffer+done;off_t off=(off_t)(base+(uint64_t)offset+done);
+  ssize_t r;int efault_retries=0;
+  for(;;){
+   r=src_pread(fd,dst,chunk,off);
+   if(r>0)break;
+   if(r<0&&errno==EINTR)continue;
+   if(r<0&&errno==EFAULT){
+    /* A concurrent GPU submit can re-protect a write-watched NVN pool page between
+       dm_guest_write_prepare and pread; XNU copyout aborts pread with EFAULT rather
+       than delivering SIGBUS/SIGSEGV to our handler. Re-prepare once, then fall back
+       to a host staging buffer + memcpy so any fault goes through the userspace handler. */
+    dm_guest_write_prepare(dst,chunk);
+    if(efault_retries++==0)continue;
+    uint8_t stage[65536];size_t sub=chunk<sizeof stage?chunk:sizeof stage;
+    do{r=src_pread(fd,stage,sub,off);}while(r<0&&errno==EINTR);
+    if(r>0){memcpy(dst,stage,(size_t)r);break;}
+   }
+   fprintf(stderr,"[totk] RomFS read error: r=%zd errno=%d (%s) off=%lld done=%llu/%llu chunk=%zu\n",
+    r,errno,strerror(errno),(long long)off,(unsigned long long)done,(unsigned long long)n,chunk);
+   runtime_fail("RomFS read failure");
+  }
+  done+=(uint64_t)r;
+ }
  { static _Atomic int dl=-1; static _Atomic long dn; int d0=atomic_load(&dl); if(d0<0){d0=getenv("TOTK_FS_DST")!=NULL;atomic_store(&dl,d0);} if(d0&&atomic_fetch_add(&dn,1)<40)
     fprintf(stderr,"[fsdst] dst=%llx size=%llu path_ok\n",(unsigned long long)(uintptr_t)buffer,(unsigned long long)n); }
  if(profile){uint64_t now=runtime_now_ns();atomic_fetch_add(&read_calls,1);atomic_fetch_add(&read_bytes,done);atomic_fetch_add(&read_ns,now-t0);atomic_fetch_add(&read_prepare_ns,t0-prep_start);
@@ -441,10 +454,16 @@ unsigned runtime_romfs_read(uint64_t *out,uint64_t h,int64_t offset,void *buffer
  *out=done;return 0;
 }
 unsigned runtime_romfs_size(int64_t *out,uint64_t h) {Entry e;if(!out||!handle_entry(h,&e))return INVALID;int fd;uint64_t base,size;handle_source(h,&e,&fd,&base,&size);*out=(int64_t)size;return 0;}
-void runtime_romfs_close(uint64_t h) {Entry e;if(!handle_entry(h,&e))runtime_fail("close invalid file handle");uint64_t j=h-0x100000000ULL;pthread_mutex_lock(&lock);int fd=handle_ovl[j]?handle_fd[j]:-1;handles[j]=0;handle_ovl[j]=0;handle_fd[j]=-1;pthread_mutex_unlock(&lock);if(fd>=0)close(fd);}
+void runtime_romfs_close(uint64_t h) {   /* the check and the release under one lock (PR #2564, handle_close.h) */
+ if(h<=0x100000000ULL||h>=0x100000000ULL+NH)handle_close_fail("close invalid file handle",h,NULL,0);
+ uint64_t j=h-0x100000000ULL;pthread_mutex_lock(&lock);uint64_t i=handles[j];
+ if(!i){uint64_t last=handle_last[j],closer=handle_closer[j];pthread_mutex_unlock(&lock);
+  handle_close_fail("close invalid file handle",h,!last?"":last-1<file_count?entry_name(entry(last-1)):"a file a mod added",closer);}
+ int fd=handle_ovl[j]?handle_fd[j]:-1;handles[j]=0;handle_ovl[j]=0;handle_fd[j]=-1;handle_last[j]=i;handle_closer[j]=handle_thread();
+ pthread_mutex_unlock(&lock);if(fd>=0)close(fd);}
 unsigned runtime_romfs_entry_type(int *out,const char *path) {
  if(!out)return INVALID;const char *p=rom_path(path);if(!p)return NOT_FOUND;if(file_index(p)!=UINT64_MAX){*out=1;return 0;}
- char dir[4096];if(snprintf(dir,sizeof(dir),"%s/",p)>=(int)sizeof(dir))return INVALID;if(folder_exists(dir)){*out=0;return 0;}return NOT_FOUND;
+ char dir[4096];if(snprintf(dir,sizeof(dir),"%s%s",p,p[strlen(p)-1]=='/'?"":"/")>=(int)sizeof(dir))return INVALID;if(folder_exists(dir)){*out=0;return 0;}return NOT_FOUND;
 }
 int runtime_romfs_owns(const char *path) {size_t n=strlen(mount_name);return n&&path&&!strncmp(path,mount_name,n)&&path[n]==':';}
 
@@ -461,6 +480,7 @@ typedef struct { RomfsDirEntry *v; size_t n,cap; } RomfsChildList;
 #define ROMFS_NDIRS 64
 typedef struct { RomfsChildList list; size_t pos; int mode; } RomfsDirState;
 static RomfsDirState romfs_dirs[ROMFS_NDIRS];
+static HandleNote romfs_dir_notes[ROMFS_NDIRS];   /* what each RomFS folder slot last held and who closed it (handle_close.h) */
 static int romfs_child_push(RomfsChildList *l,const char *name,int is_dir,int64_t size){
  if(l->n>=l->cap){l->cap=l->cap?l->cap*2:64;l->v=realloc(l->v,l->cap*sizeof *l->v);need(l->v!=NULL,"RomFS directory list");}
  RomfsDirEntry *c=&l->v[l->n++];
@@ -475,8 +495,7 @@ static void romfs_collect(RomfsChildList *l,const char *prefix,size_t pfxlen,uin
   * backwards except under Msg/, Sound/, Map/, and Character/: the message loader only keeps
   * type 1, so a file tagged 0 is skipped and no .msbt is opened; Fortune's Weave's nn::atk
   * enumerates Sound/Data/Voice and Sound/Data/Dispos for its sound tables and additional voice
-  * archives (V_JP.bin / V_EN.bin — Dispos previously crashed at main+0x14a6bc only because its
-  * "%s/%s" join produced interior "//" rejected by romfs_path_relative, fixed in rom_path above).
+  * archives (V_JP.bin / V_EN.bin).
   * The hub battle's streaming loader enumerates Map/ and Character/ too. Other directories keep
   * the old encoding until each is proven. */
  int real_type=(pfxlen>=4&&!strncmp(prefix,"Msg/",4))||(pfxlen>=6&&!strncmp(prefix,"Sound/",6))
@@ -519,7 +538,7 @@ unsigned runtime_romfs_open_dir(uint64_t *out,const char *path,int mode){
  l.n=w;
  pthread_mutex_lock(&lock);
  for(unsigned j=0;j<ROMFS_NDIRS;j++)if(!romfs_dirs[j].mode){
-  romfs_dirs[j].list=l;romfs_dirs[j].pos=0;romfs_dirs[j].mode=mode;
+  romfs_dirs[j].list=l;romfs_dirs[j].pos=0;romfs_dirs[j].mode=mode;handle_note_open(&romfs_dir_notes[j],path);
   *out=0x200000000ULL+j;pthread_mutex_unlock(&lock);return 0;}
  pthread_mutex_unlock(&lock);free(l.v);runtime_fail("RomFS directory handle table full");return INVALID;
 }
@@ -541,9 +560,10 @@ unsigned runtime_romfs_read_dir(int64_t *out,void *entries,uint64_t h,int64_t ma
  *out=n;pthread_mutex_unlock(&lock);return 0;
 }
 void runtime_romfs_close_dir(uint64_t h){
- if(!runtime_romfs_dir_handle(h))runtime_fail("close invalid RomFS directory handle");
- pthread_mutex_lock(&lock);unsigned j=(unsigned)(h-0x200000000ULL);
- free(romfs_dirs[j].list.v);memset(&romfs_dirs[j],0,sizeof romfs_dirs[j]);pthread_mutex_unlock(&lock);
+ if(h<0x200000000ULL||h>=0x200000000ULL+ROMFS_NDIRS)handle_close_fail("close invalid RomFS directory handle",h,NULL,0);
+ pthread_mutex_lock(&lock);unsigned j=(unsigned)(h-0x200000000ULL);   /* the check and the release under one lock (PR #2564) */
+ if(!romfs_dirs[j].mode){HandleNote was=romfs_dir_notes[j];pthread_mutex_unlock(&lock);handle_close_fail("close invalid RomFS directory handle",h,was.held,was.closer);}
+ free(romfs_dirs[j].list.v);memset(&romfs_dirs[j],0,sizeof romfs_dirs[j]);handle_note_close(&romfs_dir_notes[j]);pthread_mutex_unlock(&lock);
 }
 
 int runtime_romfs_handle(uint64_t h) {return h>0x100000000ULL&&h<0x100000000ULL+NH;}

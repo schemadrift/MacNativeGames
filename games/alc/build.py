@@ -34,7 +34,8 @@ The app is signed with its bundle ID as the designated requirement and records t
 Python (MNGSourceRepo, MNGWorkFolder, MNGBuildPython). The game keeps its saves (profile/), shader cache and game slot in
 ~/Library/Application Support/MacNativeGames/ALC (app/launcher.m), which a rebuild does not touch.
 
-There is no update without the game files: a rebuild with them reuses the work folder the app records."""
+update_runtime.py updates the installed app without the game files (blocker, update): the same steps from the work folder
+the app records. A step whose verified result is not there stops before it clears anything (adapter.need_game)."""
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
@@ -67,7 +68,7 @@ NO_FONTS = ('Astral Chain loads the system shared fonts: give --firmware <unpack
             '--shared-fonts <a verified font folder>')
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-from tools.port_app import adapter, bundle  # noqa: E402  MNG Launcher's side every port's build.py shares
+from tools.port_app import adapter, bundle, game_data  # noqa: E402  MNG Launcher's side every port's build.py shares
 from tools.port_app.adapter import say  # noqa: E402
 
 
@@ -220,6 +221,7 @@ def font_source(job):
         return 'shared'
     if fonts_ok(fonts_folder(job.work)):
         return 'kept'
+    adapter.need_game(job.game, 'system fonts')
     if job.game.suffix.lower() == '.xci':
         return 'card'
     raise ValueError(NO_FONTS)
@@ -290,6 +292,7 @@ def step_code(job, python, found):
     if code_done(job):
         say(f'2/{STEPS} code: the {SHOWN} code is already extracted and verified')
     else:
+        adapter.need_game(source, f'{SHOWN} code')
         say(f'2/{STEPS} code: extracting and verifying the {SHOWN} code from {source.name}')
         try:
             extract_exefs(job, python, source, VERSION, 'extract-code', update=True)
@@ -334,6 +337,7 @@ def step_data(job, python, fonts):
     if merged_done(job):
         say(f'3/{STEPS} data: the RomFS is already merged and verified')
     else:
+        adapter.need_game(job.game, f'{SHOWN} RomFS')
         base_romfs(job, python)
         say(f'3/{STEPS} data: merging the {SHOWN} update into the RomFS and verifying all six IVFC levels (several minutes)')
         shutil.rmtree(romfs, ignore_errors=True)
@@ -377,9 +381,10 @@ def step_runtime(job, python, found):
 
 
 def app_icon(job, python):
-    """<work>/build/AppIcon.icns from the base game's control data; an app without an icon still plays."""
+    """<work>/build/AppIcon.icns from the base game's control data, read once (an update has no game file); an app
+    without an icon still plays."""
     icon = job.work / 'build/AppIcon.icns'
-    if icon.is_file():
+    if icon.is_file() or job.game is None:
         return
     icon.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -406,6 +411,13 @@ def step_app(job, python, found):
         make(job, python, found, 'app', 'app', extra=[f'APP={partial}', 'GAME=', 'KEYS=', 'SELF_CONTAINED=1', 'SIGN=0'])
         if not (partial / 'Contents/Info.plist').is_file():
             raise ValueError(f'make app made no app at {partial}')
+    # The RomFS image as Tears of the Kingdom's app carries it (build_app.data_bundle; user 2026-12-09: "统一 以后 不要问我 必须和
+    # 塞尔达 统一！！！"): a bundle of its own, Contents/Helpers/GameData-<version>.bundle, signed once in the work folder and kept
+    # while the image is the same; make app's clone gives way to a link to it, and the app's seal records only the bundle's
+    # signature, so a packaging no longer hashes the image (tools/port_app/game_data.py)
+        game_data.carry(partial, job.work / f'extracted/{VERSION}/romfs',
+                        partial / f'Contents/Resources/work/extracted/{VERSION}/romfs/romfs.bin', SHOWN, BUNDLE_ID, job.work,
+                        EXPECTED['romfs'])
         record(partial, job.work)
         bundle.sign(partial, BUNDLE_ID, deep=False)
     bundle.register(job.out)
@@ -430,10 +442,15 @@ def build(argv=None):
     if update:
         check_package(update, UPDATE_TITLE, update_given=True)
     out, work = adapter.output_and_work(args, game, APP_NAME, TREE)
-    job = Job(game, update, keys, adapter.given(args.firmware), adapter.given(args.shared_fonts), out, work)
+    return make_app(Job(game, update, keys, adapter.given(args.firmware), adapter.given(args.shared_fonts), out, work))
+
+
+def make_app(job):
+    """The six steps, each skipped when the work folder holds its verified result."""
     fonts = font_source(job)
     check_space(job)
-    say(f'Astral Chain {SHOWN} from {game.name}' + (f' and {update.name}' if update else '') + f'; work folder {work}')
+    given = ' and '.join(path.name for path in (job.game, job.update) if path)
+    say(f'Astral Chain {SHOWN}' + (f' from {given}' if given else '') + f'; work folder {job.work}')
     started = time.time()
     python, found = step_tools(job)
     step_code(job, python, found)
@@ -441,19 +458,27 @@ def build(argv=None):
     step_shaders(job, python, found)
     step_runtime(job, python, found)
     step_app(job, python, found)
-    say(f'Built: {out} in {(time.time() - started) / 60:.0f} min. It carries the game: the work folder {work} is needed '
-        'again only to rebuild.')
-    return out
+    say(f'Built: {job.out} in {(time.time() - started) / 60:.0f} min. It carries the game: the work folder {job.work} is '
+        'needed again only to update or rebuild it.')
+    return job.out
 
 
-def no_update(app, work):
-    """update_runtime.py never asks (a full build only); `build.py --update-app` says why."""
-    raise ValueError('Astral Chain has no update without its game files: build it again with them '
-                     '(the work folder the app records is reused)')
+# --- the express update (update_runtime.py) -----------------------------------------------------------------------
+
+def blocker(app, work):
+    """'' when the app can be made again from its work folder without the game files, else why it cannot."""
+    return adapter.app_blocker(app, APP_NAME, BUNDLE_ID,
+                               adapter.extracted_files(work, VERSION, SHOWN, EXPECTED['exefs_sha256'], manifest=False))
+
+
+def update(app, work):
+    """The installed app made again without the game files: the build's own steps from its work folder."""
+    app, work = adapter.ready_to_update(app, work, blocker=blocker)
+    make_app(Job(None, None, None, None, None, app, work))
 
 
 def main(argv=None):
-    return adapter.main(build, no_update, argv)
+    return adapter.main(build, update, argv)
 
 
 if __name__ == '__main__':

@@ -71,7 +71,7 @@ class HoldWiring(unittest.TestCase):
         link = function_body(self.mtl, '- (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update {')
         mac = link.index('#if !TARGET_OS_IPHONE')
         skip = link.index('nvn_hold_skip(&g_hold, tts, ip->period, tick,')
-        taken = link.index('g_pq_read = interp >= 0 ? g_pq_in - 1 : g_pq_in;')
+        taken = link.index('g_pq_read = interp >= 0 ? ticket - 1 : ticket;')
         merge = link.index('g_link_dropped += ticket - first;')
         self.assertLess(mac, skip)
         self.assertLess(skip, taken, 'a held tick leaves the frame in the queue')
@@ -88,13 +88,19 @@ class HoldWiring(unittest.TestCase):
         self.assertIn('if (link_paced) { if (mtl_link_wait_tick(', acquire, 'the same condition paces the frame')
         self.assertIn('atomic_load(&g_link_paced_ticks)}', function_body(self.mtl, 'uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {'))
 
+    def test_own_clock_at_60_is_ocarina_of_time_on_promotion_only(self):
+        """30 a second stays on the refreshes (measured worse by our clock), as does every other game and display."""
+        self.assertIn('(r == 60 && g_paced_hz == 120 && own_clock_on() && mtl_display_holds_any())', function_body(self.hle, 'static int mfx_own_clock(void) {'))
+        self.assertIn('#ifdef GAME_OOT\nenum { OWN_CLOCK_DEFAULT = 1 };\n#else\nenum { OWN_CLOCK_DEFAULT = 0 };\n#endif', self.hle)
+        self.assertIn('front_display_holds_80() && mtl_display_hz() == 120', function_body(self.mtl, 'int mtl_display_holds_any(void) {'))
+
     def test_switches(self):
         self.assertIn('getenv("DM_PRESENT_HOLD")', self.mtl)
         flags = function_body(self.mtl, 'static int present_hold_flag(const char *name, int v) {')
         for name in ('present_hold', 'present_late_n', 'present_late_us', 'present_late_copy_us'):
             self.assertIn(f'!strcmp(name,"{name}")', flags)
         self.assertIn('if (present_hold_flag(name, v)) return;', function_body(self.mtl, 'void dm_gfx_set_flag(const char *name, int v) {'))
-        self.assertRegex(self.mtl, re.escape('static _Atomic int g_late_n = -1, g_late_handover_us, g_late_copy_us;'), 'the late-frame diagnostic is off by default')
+        self.assertRegex(self.mtl, re.escape('static _Atomic int g_present_late_n = -1, g_late_handover_us, g_late_copy_us;'), 'the late-frame diagnostic is off by default')
 
 
 if __name__ == '__main__':

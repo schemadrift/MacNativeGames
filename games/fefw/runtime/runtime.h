@@ -11,6 +11,7 @@ typedef struct {
  const Symbol *symbols; unsigned nsym; const Reloc *relocs; unsigned nreloc;
  const Gate *gates; unsigned ngate; unsigned *hash, hash_mask;
  uint8_t *base; unsigned relative, symbolic, cross, weak;
+ unsigned interposed; const char *first_interposed;   /* references bound to an earlier module's definition (symbol_bind.h) */
 } Module;
 extern pthread_key_t runtime_keys[8];
 _Noreturn void runtime_fail(const char *message);
@@ -89,6 +90,7 @@ uint32_t svc_thread_main_init(void);
 int svc_thread(int num,uint64_t *regs);
 
 void *runtime_gfx_override(const char *name);
+void *runtime_page_override(const char *name);   /* console_pages.c: asked last */
 int runtime_gfx_fault(void *addr,int is_write,void *context);
 /* A thread that reads guest memory it does not own (uniform snapshot copies) sets this around the read: a SIGBUS / SIGSEGV
    on that thread then returns 1 from sigsetjmp instead of taking the process down (loader.c signal handler). */
@@ -195,8 +197,8 @@ int runtime_gamepad_game_input(void);   /* any thread: 1 while the game gets the
    independently of guest polling. */
 void runtime_gamepad_settings_enable(int enabled);
 int runtime_gamepad_settings_requested(void);
-int runtime_gamepad_settings_button(void);               /* -1: L3 + R3 together; else the physical button (controller_map.h) */
-void runtime_gamepad_settings_button_set(int physical);   /* the key bindings; saved in controller-settings.txt, -1 the default */
+int runtime_gamepad_settings_button(void);               /* -1: L3 + R3 together, -2: off; else the physical button (controller_map.h) */
+void runtime_gamepad_settings_button_set(int physical);   /* the key bindings; saved in controller-settings.txt (-1 default, -2 "none") */
 int runtime_gamepad_screenshot_button(void);               /* the button held 3 s for a screenshot (controller_map.h), -1 none */
 void runtime_gamepad_screenshot_button_set(int physical); /* the key bindings; saved in controller-screenshot.txt (none: "none"), the touchpad the default */
 /* Forget held buttons and sticks: macOS stops delivering controller events (including releases) while the app is in

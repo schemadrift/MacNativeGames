@@ -49,7 +49,11 @@ void mtl_pool_invalidate(const pool_t *p, uint64_t off, uint64_t n);
 uint64_t mtl_pool_read_check(const uint8_t *p, uint64_t n, uint64_t *ticket);   // nvn_mtl.m: a one-off read of a pending GPU write (TOTK_SYNC_LAG)
 void mtl_pool_read_wait(uint64_t fence, uint64_t ticket);
 NVN(nvnMemoryPoolInvalidateMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, size_t n) {
+#ifdef GAME_SPLR
+    if (off < 0 || !n) return;
+#else
     if (off < 0) return;
+#endif
     const pool_t *o = (const pool_t *)p;
     uint64_t ticket = 0, f = o->mem ? mtl_pool_read_check(o->mem + off, n, &ticket) : 0;
     if (f) { NVN_BLOCKING(); mtl_pool_read_wait(f, ticket); }
@@ -83,8 +87,9 @@ NVN(nvnTextureGetSamples, int, const NVNtexture *t) { return CTX(t)->d.samples; 
 NVN(nvnTextureGetSwizzle, void, const NVNtexture *t, NVNtextureSwizzle *r, NVNtextureSwizzle *g, NVNtextureSwizzle *b, NVNtextureSwizzle *a) { get_swizzle(&CTX(t)->d, r, g, b, a); }
 NVN(nvnTextureGetDepthStencilMode, NVNtextureDepthStencilMode, const NVNtexture *t) { (void)t; return NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH; }
 NVN(nvnTextureGetStride, ptrdiff_t, const NVNtexture *t) { return (ptrdiff_t)CTX(t)->d.stride; }
+void nvn_pool_mark_addressed(const pool_t *p);
 NVN(nvnTextureGetTextureAddress, NVNtextureAddress, const NVNtexture *t) {
-    const tex_t *o=CTX(t);if(o->pool)mtl_pool_addressed(o->pool,o->pool->mem,o->pool->size);
+    const tex_t *o=CTX(t);if(o->pool)nvn_pool_mark_addressed(o->pool);
     return (NVNtextureAddress)(uintptr_t)o->mem;
 }
 NVN_NOPROTO(nvnTextureGetMemoryPool, const NVNmemoryPool *, const NVNtexture *t) { return (const NVNmemoryPool *)(const void *)CTX(t)->pool; }
@@ -239,8 +244,9 @@ NVN_EXTRA(nvnCommandBufferBindStorageBuffersDeferred, void, NVNcommandBuffer *c,
 NVN_EXTRA(nvnCommandBufferBindImagesDeferred, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNimageHandle *h) { nvn_bind_handles_deferred(c, OP_BIND_IMG, st, first, n, (const uint64_t *)h, 16 + 8 * (size_t)n); }
 NVN_EXTRA(nvnCommandBufferBindSeparateTexturesDeferred, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNseparateTextureHandle *h) { nvn_bind_handles_deferred(c, OP_BIND_TEX, st, first, n, (const uint64_t *)h, 16 + 8 * (size_t)n); }
 NVN_EXTRA(nvnCommandBufferBindSeparateSamplersDeferred, void, NVNcommandBuffer *c, NVNshaderStage st, int first, int n, const NVNseparateSamplerHandle *h) { nvn_bind_handles_deferred(c, OP_BIND_SAMP, st, first, n, (const uint64_t *)h, 16 + 8 * (size_t)n); }
-/* Memory callbacks are never needed: records live in host memory (hle_nvn.c cmd_reserve). */
-NVN_EXTRA(nvnCommandBufferSetControlMemoryCallbackEnabled, void, NVNcommandBuffer *c, NVNboolean e) { (void)c; (void)e; }
+/* Command records live in host memory (hle_nvn.c cmd_reserve), so the command-memory callback is never needed.
+   Control-memory refills (hle_nvn.c ctl_ensure) honor SetControlMemoryCallbackEnabled so disabled callbacks never run. */
+NVN_EXTRA(nvnCommandBufferSetControlMemoryCallbackEnabled, void, NVNcommandBuffer *c, NVNboolean e) { ((cmd_t *)c)->ctl_cb_off = (e & 0xff) == 0; }
 NVN_NOPROTO(nvnCommandBufferSetCommandMemoryCallbackEnabled, void, NVNcommandBuffer *c, NVNboolean e) { (void)c; (void)e; }
 /* Tiled-cache subtile size, ZCull compression and debug checkpoints are hardware tuning / debugging hints. */
 NVN_EXTRA(nvnCommandBufferOverrideSubtileSize, void, NVNcommandBuffer *c) { (void)c; }
@@ -279,7 +285,9 @@ NVN(nvnCommandBufferSetConservativeRasterDilate, void, NVNcommandBuffer *c, floa
 NVN(nvnCommandBufferSetSampleMask, void, NVNcommandBuffer *c, int m) {
     (void)c; if ((m & 0xffff) != 0xffff) { static int once; if (!once++) LOG("【红】SetSampleMask %#x: fixed-function sample mask not applied", m); }
 }
+#ifndef GAME_SPLR
 NVN(nvnCommandBufferSetAlphaRef, void, NVNcommandBuffer *c, float r) { (void)c; (void)r; }   /* only used with the alpha test, reported in the replay */
+#endif
 /* Metal always restarts strips at the all-ones index; other restart indices are reported. */
 NVN(nvnCommandBufferSetPrimitiveRestart, void, NVNcommandBuffer *c, uint32_t e, int index) {
     (void)c; if ((e & 0xff) && index != -1 && index != 0xffff) { static int once; if (!once++) LOG("【红】SetPrimitiveRestart index %#x: Metal restarts only at the all-ones index", index); }

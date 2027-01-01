@@ -1,7 +1,14 @@
+#if defined(GAME_OOT)
+/* Ocarina of Time (as games/totk's): what the settings panel's key bindings drawings (bindings_diagram.h, shared/) write and how they colour it:
+   the kind of each action (moving and camera, combat, actions, menus: DIAGRAM_* there), the few words on a key, the
+   legend's words, the mouse's title and what moving it does, and the right stick's callout. Included by bindings_diagram.h
+   after the kinds and their colours. */
+#else
 /* Tears of the Kingdom, Breath of the Wild (GAME_BOTW), Donkey Kong Bananza and Pokemon Pokopia: what the settings panel's key bindings drawings (bindings_diagram.h, shared/) write and how they colour it:
    the kind of each action (moving and camera, combat, actions, menus: DIAGRAM_* there), the few words on a key, the
    legend's words, the mouse's title and what moving it does, and the right stick's callout. Included by bindings_diagram.h
    after the kinds and their colours. */
+#endif
 #pragma once
 
 static int diagram_kind(int action) {
@@ -21,7 +28,7 @@ static NSString *diagram_action_short(int action) {
   case KEYMAP_Y:return settings_text("攻击","Attack");
   case KEYMAP_ZR:return settings_text("弓","Bow");
   case KEYMAP_ZL:return settings_text("锁定","Lock on");
-#ifdef GAME_BOTW
+#if defined(GAME_BOTW) || defined(GAME_BOTW2)
   case KEYMAP_L:return settings_text("希卡石","Rune");
 #else
   case KEYMAP_L:return settings_text("能力","Ability");

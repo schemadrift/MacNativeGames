@@ -11,7 +11,7 @@ import subprocess
 from build_proof_tools import build as build_proof_tools, TOOLS as PROOF_TOOLS, HEADERS as PROOF_HEADERS
 from shader_pins import SPIRV_CROSS, SPIRV_CROSS_SOURCES, SPIRV_CROSS_FLAGS
 
-GAME = Path(__file__).resolve().parents[1]
+GAME = Path(os.environ['MNG_TRANSLATOR_GAME']).resolve() if os.environ.get('MNG_TRANSLATOR_GAME') else Path(__file__).resolve().parents[1]   # games/cp77 builds its own translator with this script
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
@@ -35,7 +35,7 @@ def main():
     xlate=work/'xlate';shutil.copytree(source,xlate,dirs_exist_ok=True)
     cross=work/'spirv-cross'
     if not (cross/'.git').exists():
-        run(['git','init','-q',cross]);run(['git','-C',cross,'fetch','-q','--depth','1',*SPIRV_CROSS]);run(['git','-C',cross,'checkout','-q','FETCH_HEAD'])
+        run(['git','init','-q',cross]);run(['git','-C',cross,'-c','http.version=HTTP/1.1','fetch','-q','--depth','1',*SPIRV_CROSS]);run(['git','-C',cross,'checkout','-q','FETCH_HEAD'])
     if subprocess.check_output(['git','-C',cross,'rev-parse','HEAD'],text=True).strip()!=SPIRV_CROSS[1]:raise ValueError('SPIRV-Cross pin mismatch')
     obj=work/'spvc';obj.mkdir(exist_ok=True)
     jobs=[(cross/n,obj/(n+'.o'))for n in SPIRV_CROSS_SOURCES if n!='main.cpp']+[(source/'spirv_cross_inproc.cpp',obj/'inproc.o')]

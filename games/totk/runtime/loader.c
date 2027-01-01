@@ -1,5 +1,6 @@
 /* Native ARM64 module loader. Guest images and generated metadata stay local. */
 #include "runtime.h"
+#include "crash_log.h"   /* a crash's whole story for the site's crash log */
 #include "totk_ui_lang.h"
 #include <TargetConditionals.h>
 #include <dlfcn.h>
@@ -21,10 +22,11 @@
 #include "game_data.h"
 #include "game_patches.h"
 #include "game_version.h"
+#include "symbol_bind.h"   /* rtld's rule for which definition a symbol reference binds to (relocate) */
 #include <errno.h>
 pthread_key_t runtime_keys[8];
 static uint64_t timer_calls, svc_calls;
-_Noreturn void runtime_fail(const char *message) { fprintf(stderr,"[totk] FAIL: %s\n",message); exit(1); }
+_Noreturn void runtime_fail(const char *message) { fprintf(stderr,"[totk] FAIL: %s\n",message); mng_fail(1, "exit-fail", "%s", message); }
 static void need(bool c,const char *m) { if(!c) runtime_fail(m); }
 /* The modules' tables (layout, symbols, relocations, gates) that scripts/prepare_runtime.py derives from the player's
    verified rewrites: runtime-tables.bin in the game data folder (game_data.h), mapped at start. Nothing of them is compiled
@@ -85,7 +87,8 @@ static unsigned hash_name(const char *s) { unsigned h=2166136261u; for(;*s;s++)h
 static void make_hash(Module *m) {
  unsigned cap=16;while(cap<m->nsym*2)cap<<=1;
  m->hash=calloc(cap,sizeof(unsigned));need(m->hash!=NULL,"symbol hash allocation");m->hash_mask=cap-1;
- for(unsigned i=1;i<m->nsym;i++)if(m->symbols[i].defined) {
+ /* the lookup by name (runtime_symbol, rtld's lookup_global_auto) finds definitions that are not LOCAL */
+ for(unsigned i=1;i<m->nsym;i++)if(m->symbols[i].defined&&m->symbols[i].binding) {
   const char *s=m->symbols[i].name;unsigned p=hash_name(s)&m->hash_mask;
   while(m->hash[p]&&strcmp(s,m->symbols[m->hash[p]].name))p=(p+1)&m->hash_mask;
   if(!m->hash[p])m->hash[p]=i;
@@ -102,12 +105,20 @@ static void *module_symbol(Module *m,const char *name) {
 }
 void *runtime_symbol(const char *name) {
  for(unsigned i=0;i<NM;i++){void *p=module_symbol(&modules[i],name);if(p)return p;}
+#ifdef GAME_LOADS_NRO
+ return runtime_ro_symbol(name);   /* ro_host.c: the NRO modules loaded through nn::ro */
+#else
  return NULL;
+#endif
 }
 uint8_t *runtime_module_base(const char *name){for(unsigned i=0;i<NM;i++)if(!strcmp(modules[i].name,name))return modules[i].base;return NULL;}
 /* Is pc in a module's original code (not in the patch area, where rewritten windows and gates are)? Called from a signal
    handler (threads.c, asynchronous preemption, both games): only reads the module table. */
+#ifdef GAME_LOADS_NRO
+int runtime_guest_code_pc(uint64_t pc){for(unsigned i=0;i<NM;i++){uint64_t b=(uintptr_t)modules[i].base;if(b&&pc>=b&&pc-b<modules[i].text_end)return 1;}return runtime_ro_code_pc(pc);}
+#else
 int runtime_guest_code_pc(uint64_t pc){for(unsigned i=0;i<NM;i++){uint64_t b=(uintptr_t)modules[i].base;if(b&&pc>=b&&pc-b<modules[i].text_end)return 1;}return 0;}
+#endif
 /* RELRO in newer SDKs protects relocated data after linking. Keep permissions at
  * the guest's 4 KiB granularity. A Darwin 16 KiB page receives the union of its
  * four guest permissions, so protecting an edge never removes access from an
@@ -143,7 +154,11 @@ uint64_t runtime_module_permission(uint64_t address,uint64_t size,unsigned permi
   fprintf(stderr,"[totk] %s data permission +%#llx size=%#llx perm=%u\n",m->name,(unsigned long long)off,(unsigned long long)size,permission);
   return 0;
  }
+#ifdef GAME_LOADS_NRO
+ return runtime_ro_permission(address,size,permission);   /* an NRO's nn::ro::ProtectRelro (ro_host.c) */
+#else
  return 0xd401;
+#endif
 }
 uint64_t runtime_module_lock_permission(uint64_t address,uint64_t size,unsigned mask,unsigned attribute){
  if(address&4095)return 0xcc01;
@@ -159,7 +174,11 @@ uint64_t runtime_module_lock_permission(uint64_t address,uint64_t size,unsigned 
   for(uint64_t p=0;p<size/4096;p++)module_permissions[i][first+p]|=16;
   pthread_mutex_unlock(&module_permission_lock);return 0;
  }
+#ifdef GAME_LOADS_NRO
+ return runtime_ro_lock_permission(address,size,mask,attribute);
+#else
  return 0xd401;
+#endif
 }
 int runtime_module_query(uint64_t address,uint64_t *base,uint64_t *size,unsigned *state,unsigned *permission,unsigned *attribute){
  for(unsigned i=0;i<NM;i++){
@@ -176,15 +195,40 @@ int runtime_module_query(uint64_t address,uint64_t *base,uint64_t *size,unsigned
  }
  return 0;
 }
-void runtime_describe_address(uint64_t a,char *out,size_t n){for(unsigned i=0;i<NM;i++)if(a>=(uintptr_t)modules[i].base&&a<(uintptr_t)modules[i].base+modules[i].size){snprintf(out,n,"%s+0x%llx",modules[i].name,(unsigned long long)(a-(uintptr_t)modules[i].base));return;}Dl_info di;if(dladdr((void *)(uintptr_t)a,&di)&&di.dli_sname){snprintf(out,n,"%s+0x%llx",di.dli_sname,(unsigned long long)(a-(uintptr_t)di.dli_saddr));return;}snprintf(out,n,"0x%llx",(unsigned long long)a);}
+void runtime_describe_address(uint64_t a,char *out,size_t n){for(unsigned i=0;i<NM;i++)if(a>=(uintptr_t)modules[i].base&&a<(uintptr_t)modules[i].base+modules[i].size){snprintf(out,n,"%s+0x%llx",modules[i].name,(unsigned long long)(a-(uintptr_t)modules[i].base));return;}
+#ifdef GAME_LOADS_NRO
+ {const char *nro;uint64_t off;if(runtime_ro_module_offset(a,&nro,&off)){snprintf(out,n,"NRO %.16s+0x%llx",nro,(unsigned long long)off);return;}}
+#endif
+Dl_info di;if(dladdr((void *)(uintptr_t)a,&di)&&di.dli_sname){snprintf(out,n,"%s+0x%llx",di.dli_sname,(unsigned long long)(a-(uintptr_t)di.dli_saddr));return;}snprintf(out,n,"0x%llx",(unsigned long long)a);}
 /* Guest frame-pointer chain. Guest threads run on guest stacks (not the host pthread stack), so frames are read with
    mach_vm_read_overwrite (a bad pointer ends the walk instead of faulting); the chain must grow upwards. */
 void runtime_trace_guest(uint64_t fp,uint64_t lr) {
  for(unsigned n=0;n<16;n++) {
   for(unsigned i=0;i<NM;i++)if(lr>=(uintptr_t)modules[i].base&&lr<(uintptr_t)modules[i].base+modules[i].size)fprintf(stderr,"[totk] caller %s+0x%llx\n",modules[i].name,(unsigned long long)(lr-(uintptr_t)modules[i].base));
+#ifdef GAME_LOADS_NRO
+  {const char *nro;uint64_t off;if(runtime_ro_module_offset(lr,&nro,&off))fprintf(stderr,"[totk] caller NRO %.16s+0x%llx\n",nro,(unsigned long long)off);}   /* ro_host.c */
+#endif
   if(!fp||fp%8)break;uint64_t f[2];mach_vm_size_t got=0;
   if(mach_vm_read_overwrite(mach_task_self(),fp,16,(uintptr_t)f,&got)!=KERN_SUCCESS||got!=16)break;
   lr=f[1];if(f[0]<=fp||f[0]-fp>(64u<<20))break;fp=f[0];
+ }
+}
+/* After a guest Break: the words on the guest stack above fp that point just past a call in a module's code, nearest
+   first. They are the return addresses of the frames the frame-pointer chain above shows and of those it cannot (a
+   function without a frame record, a module the chain does not name). Reads with mach_vm_read_overwrite. */
+void runtime_scan_guest_stack(uint64_t fp) {
+ if(!fp||fp%8)return;
+ unsigned shown=0;
+ for(uint64_t at=fp;at<fp+(32u<<10)&&shown<48;at+=512){
+  uint64_t w[64];mach_vm_size_t got=0;
+  if(mach_vm_read_overwrite(mach_task_self(),at,sizeof w,(uintptr_t)w,&got)!=KERN_SUCCESS||got!=sizeof w)break;
+  for(unsigned k=0;k<64&&shown<48;k++){
+   uint64_t v=w[k];uint32_t insn;mach_vm_size_t read=0;char where[96];
+   if(v%4||!runtime_guest_code_pc(v)||mach_vm_read_overwrite(mach_task_self(),v-4,4,(uintptr_t)&insn,&read)!=KERN_SUCCESS||read!=4)continue;
+   if((insn&0xfc000000)!=0x94000000&&(insn&0xfffffc1f)!=0xd63f0000&&(insn&0xfefff800)!=0xd63f0800)continue;   /* bl, blr, blraa(z) / blrab(z) */
+   runtime_describe_address(v,where,sizeof where);
+   fprintf(stderr,"[totk] on the stack at fp+%#llx: %s\n",(unsigned long long)(at+8*k-fp),where);shown++;
+  }
  }
 }
 static void *required(const char *name) { void *p=runtime_symbol(name);if(!p){fprintf(stderr,"missing %s\n",name);runtime_fail("required symbol");}return p; }
@@ -272,7 +316,70 @@ static void export_ios_text(const char *rewritten,const char *out) {
   printf("%s text_bytes=%zu patched_words=%u patch_area_bytes=%zu patched_words=%u\n",m->name,n,diff,p1-p0,pdiff);}
 }
 #endif
+#ifdef GAME_LOADS_NRO
+/* Lazy binding (games/ssbu/runtime/loader.c, the same code): main imports functions that only an NRO module defines,
+   which the game loads later through nn::ro (Tears of the Kingdom NS2: 29 porter::global functions); on a Switch the
+   dynamic linker binds such a PLT slot at its first call. Here every unresolved strong JUMP_SLOT points at
+   runtime_lazy_bind_entry (lazy_bind.S): the PLT stub enters it with x16 = the slot's address, and runtime_lazy_bind
+   fills the slot from whichever module defines the symbol by then. A call before any loaded module defines it stops with
+   the symbol's name. */
+const char *runtime_rewritten_dir;   /* argv[1]: ro_host.c reads <it>/nro */
+typedef struct { uint64_t slot; const char *name; } LazySlot;
+static LazySlot *lazy_slots;static unsigned lazy_count,lazy_cap,lazy_bound;
+static pthread_rwlock_t lazy_lock=PTHREAD_RWLOCK_INITIALIZER;static int lazy_sorted;
+extern char runtime_lazy_bind_entry[];
+void *runtime_lazy_bind_target;   /* lazy_bind.S calls runtime_lazy_bind through its host-stack wrapper */
+static int lazy_cmp(const void *a,const void *b){uint64_t x=((const LazySlot *)a)->slot,y=((const LazySlot *)b)->slot;return x<y?-1:x>y;}
+/* Before the game runs, slots are appended and sorted once (lazy_ready); NRO modules defer theirs while it runs (ro_host.c),
+   which inserts in order under the write lock. */
+static void lazy_add(uint64_t slot,const char *name){
+ pthread_rwlock_wrlock(&lazy_lock);
+ if(lazy_count==lazy_cap){lazy_cap=lazy_cap?lazy_cap*2:1024;lazy_slots=realloc(lazy_slots,lazy_cap*sizeof *lazy_slots);need(lazy_slots!=NULL,"lazy slot table");}
+ unsigned at=lazy_count;
+ if(lazy_sorted){unsigned lo=0,hi=lazy_count;while(lo<hi){unsigned mid=(lo+hi)/2;if(lazy_slots[mid].slot<slot)lo=mid+1;else hi=mid;}at=lo;
+  memmove(&lazy_slots[at+1],&lazy_slots[at],(lazy_count-at)*sizeof *lazy_slots);}
+ lazy_slots[at]=(LazySlot){slot,name};lazy_count++;
+ pthread_rwlock_unlock(&lazy_lock);
+}
+void *runtime_lazy_defer(uint64_t slot,const char *name){lazy_add(slot,name);return runtime_lazy_bind_entry;}
+/* A slot an NRO bound at its load to another NRO's function (ro_host.c): kept by name too, so runtime_lazy_unbind finds it. */
+void runtime_lazy_track(uint64_t slot,const char *name){lazy_add(slot,name);}
+/* An unloaded NRO's slots are forgotten (their memory goes away with it). */
+void runtime_lazy_forget(uint64_t lo,uint64_t hi){
+ pthread_rwlock_wrlock(&lazy_lock);unsigned k=0;
+ for(unsigned i=0;i<lazy_count;i++)if(lazy_slots[i].slot<lo||lazy_slots[i].slot>=hi)lazy_slots[k++]=lazy_slots[i];
+ lazy_count=k;pthread_rwlock_unlock(&lazy_lock);
+}
+/* The slots of other modules that point into an unloaded NRO's [lo, hi) go back to runtime_lazy_bind_entry, so their next
+   call binds again to whichever module defines the symbol then (games/ssbu, 2026-10-24: an NRO loaded again elsewhere). */
+unsigned runtime_lazy_unbind(uint64_t lo,uint64_t hi){
+ pthread_rwlock_wrlock(&lazy_lock);unsigned n=0;
+ for(unsigned i=0;i<lazy_count;i++){uint64_t *slot=(uint64_t *)(uintptr_t)lazy_slots[i].slot,v=__atomic_load_n(slot,__ATOMIC_ACQUIRE);
+  if(v>=lo&&v<hi){__atomic_store_n(slot,(uint64_t)(uintptr_t)runtime_lazy_bind_entry,__ATOMIC_RELEASE);n++;}}
+ pthread_rwlock_unlock(&lazy_lock);
+ return n;
+}
+static uint64_t runtime_lazy_bind(uint64_t slot){
+ pthread_rwlock_rdlock(&lazy_lock);
+ LazySlot key={slot,NULL},*hit=bsearch(&key,lazy_slots,lazy_count,sizeof *lazy_slots,lazy_cmp);const char *name=hit?hit->name:NULL;unsigned total=lazy_count;
+ pthread_rwlock_unlock(&lazy_lock);
+ if(!name){fprintf(stderr,"[totk] lazy bind from slot %#llx, which was never deferred\n",(unsigned long long)slot);runtime_fail("lazy bind from an unknown slot");}
+ void *p=runtime_symbol(name);
+ if(!p){fprintf(stderr,"[totk] lazy bind: %s is called before a loaded module defines it\n",name);runtime_fail("lazy-bound import unresolved");}
+ __atomic_store_n((uint64_t *)(uintptr_t)slot,(uint64_t)(uintptr_t)p,__ATOMIC_RELEASE);
+ unsigned n=__atomic_add_fetch(&lazy_bound,1,__ATOMIC_RELAXED);
+ if(n<=32||n%100==0)fprintf(stderr,"[totk] lazy bind %u/%u: %s\n",n,total,name);
+ return (uint64_t)(uintptr_t)p;
+}
+static void lazy_ready(void){
+ pthread_rwlock_wrlock(&lazy_lock);qsort(lazy_slots,lazy_count,sizeof *lazy_slots,lazy_cmp);lazy_sorted=1;pthread_rwlock_unlock(&lazy_lock);
+ runtime_lazy_bind_target=runtime_hle_wrap_named((void *)runtime_lazy_bind,"runtime_lazy_bind");
+ if(lazy_count)fprintf(stderr,"[totk] %u imports bound at their first call (defined by modules loaded later)\n",lazy_count);
+}
+#endif
 static void relocate(Module *m) {
+ const uint8_t *dynsym=symbol_table_of(m->base,m->key_off,m->data_off,m->nsym);
+ need(dynsym!=NULL,"module dynamic symbol table (MOD0, DT_SYMTAB)");
  for(unsigned i=0;i<m->nreloc;i++) {
   const Reloc *r=&m->relocs[i];
   need(r->where>=m->data_off&&r->where+8<=m->key_off&&r->symbol<m->nsym,"relocation bounds");
@@ -283,7 +390,17 @@ static void relocate(Module *m) {
    const Symbol *s=&m->symbols[r->symbol];void *p=r->kind==1026?runtime_observer(s->name):NULL;
    if(!p)p=runtime_override(s->name);
    if(p)p=runtime_hle_wrap_named(p,s->name);   /* host replacements run on the thread's host stack */
-   if(!p)p=s->defined?(s->value<m->key_off?m->base+s->value:NULL):runtime_symbol(s->name);
+   if(!p) {   /* symbol_bind.h: default visibility binds the first definition in load order, as rtld does */
+    uint64_t value;unsigned visibility=symbol_visibility(dynsym,r->symbol,&value);
+    need(value==s->value,"module dynamic symbol table differs from the game tables");
+    void *own=s->defined&&s->value<m->key_off?m->base+s->value:NULL;
+    p=symbol_bind(s->defined,s->binding,visibility,own,runtime_symbol,s->name);
+    if(p&&s->defined&&p!=own){if(!m->interposed)m->first_interposed=s->name;m->interposed++;}
+   }
+#ifdef GAME_LOADS_NRO
+   /* a JUMP_SLOT whose symbol only an NRO module defines (porter::global, ro_host.c): bound at its first call */
+   if(!p&&s->binding!=2&&r->kind==1026&&!s->defined)p=runtime_lazy_defer((uintptr_t)m->base+r->where,s->name);
+#endif
    if(!p&&s->binding!=2){fprintf(stderr,"%s unresolved %s\n",m->name,s->name);runtime_fail("strong import unresolved");}
    if(!p)m->weak++;
    if(p&&!s->defined)m->cross++;
@@ -469,7 +586,7 @@ static void crash(int num,siginfo_t *info,void *context) {
  if(runtime_gfx_fault(info->si_addr,(u->uc_mcontext->__es.__esr>>6)&1,context))return;
  if((num==SIGBUS||num==SIGSEGV)&&runtime_fault_guard){sigjmp_buf *g=runtime_fault_guard;runtime_fault_guard=NULL;siglongjmp(*g,1);}   /* guarded host access to guest memory (uniform snapshot copies, texture reads, ReadTexels / WriteTexels) */
  uint64_t pc=u->uc_mcontext->__ss.__pc,fp=u->uc_mcontext->__ss.__fp;
- signal_hex("[totk] signal=",num);signal_hex("fault=",(uintptr_t)info->si_addr);signal_hex("esr=",u->uc_mcontext->__es.__esr);
+ crash_log_begin("signal");signal_hex("[totk] signal=",num);signal_hex("fault=",(uintptr_t)info->si_addr);signal_hex("esr=",u->uc_mcontext->__es.__esr);
  {mach_vm_address_t ra=(uintptr_t)info->si_addr;mach_vm_size_t rs=0;vm_region_basic_info_data_64_t ri;mach_msg_type_number_t rc=VM_REGION_BASIC_INFO_COUNT_64;mach_port_t ro=0;
   if(mach_vm_region(mach_task_self(),&ra,&rs,VM_REGION_BASIC_INFO_64,(vm_region_info_t)&ri,&rc,&ro)==KERN_SUCCESS){signal_hex("region=",ra);signal_hex("region size=",rs);signal_hex("region prot=",(uint64_t)ri.protection|((uint64_t)ri.max_protection<<8));}}signal_hex("pc=",pc);signal_hex("lr=",u->uc_mcontext->__ss.__lr);signal_hex("fp=",fp);
 #ifdef GAME_BOTW
@@ -523,7 +640,10 @@ static void crash(int num,siginfo_t *info,void *context) {
   if(r<29&&mach_vm_read_overwrite(mach_task_self(),u->uc_mcontext->__ss.__x[r]+(uint64_t)off,8,(uintptr_t)&hp,&got)==KERN_SUCCESS&&got==8&&mach_vm_read_overwrite(mach_task_self(),hp,sizeof(hh),(uintptr_t)hh,&got)==KERN_SUCCESS&&got==sizeof(hh)&&hh[5]==hp&&hh[6]<0x40000000ULL){
    int fd=open(dp,O_WRONLY|O_CREAT|O_TRUNC,0644);if(fd>=0){uint64_t done=0;static char buf[65536];while(done<hh[6]){uint64_t n=hh[6]-done;if(n>sizeof buf)n=sizeof buf;
     if(mach_vm_read_overwrite(mach_task_self(),hp+done,n,(uintptr_t)buf,&got)!=KERN_SUCCESS||got!=n)break;if(write(fd,buf,(size_t)n)!=(ssize_t)n)break;done+=n;}close(fd);signal_hex("heapdump bytes=",done);}}}}
- _exit(128+num);
+#if !TARGET_OS_IPHONE
+ {extern void runtime_mem_scan_crash(void);runtime_mem_scan_crash();}   /* mscan watch / bp armed: the hits so far (runtime/mem_scan.h) */
+#endif
+ crash_put_memory(context); mng_exit_signal(128 + num, "exit-crash", "a crash: the report above");
 }
 static void *probe_thread(void *unused) {
  (void)unused;runtime_thread_init();
@@ -542,14 +662,18 @@ static void probe(void) {
 }
 int runtime_module_offset(uint64_t pc,const char **name,uint64_t *off) {
  for(unsigned i=0;i<NM;i++)if(pc>=(uintptr_t)modules[i].base&&pc<(uintptr_t)modules[i].base+modules[i].size){*name=modules[i].name;*off=pc-(uintptr_t)modules[i].base;return 1;}
+#ifdef GAME_LOADS_NRO
+ return runtime_ro_module_offset(pc,name,off);
+#else
  return 0;
+#endif
 }
 uintptr_t runtime_frame_controller_return_pc(void) {
-#if defined(GAME_BOTW) || defined(GAME_NS2)
- return 0; /* no survey on Breath of the Wild or a Switch 2 game */
-#elif defined(TOTK_GAME_V143)
+#if defined(GAME_BOTW) || (defined(GAME_NS2) && !defined(GAME_TOTK2))
+ return 0; /* no survey on Breath of the Wild or other Switch 2 games */
+#elif defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
  /* The older graphics diagnostic reads the pre-1.4 controller layout. The survey only needs the system object (caller's x19
-    at x29 + 0x38, same frame as 1.2.1) for its frame-end fence, so 1.4.3 finds it only while TOTK_SURVEY is on. */
+    at x29 + 0x38, same frame as 1.2.1; main+0x2c1e2a8 on NS2 1.4.3) for its frame-end fence, so 1.4.3 / NS2 finds it only while TOTK_SURVEY is on. */
  const char *survey=getenv("TOTK_SURVEY");
  return survey&&!strcmp(survey,"1")?(uintptr_t)modules[0].base+GAME_ADDR(0x8f6cbc):0;
 #else
@@ -567,12 +691,50 @@ void runtime_startup_checkpoint(uintptr_t caller) {
  if(!getenv("TOTK_VERIFY_STARTUP"))return;
  need(caller==(uintptr_t)modules[0].base+GAME_ADDR(0xe995c4),"checkpoint not reached from original nnMain");
  for(unsigned i=0;i<NM;i++){uint32_t state;memcpy(&state,modules[i].base+modules[i].ctor_flag,4);need(state==2,"constructor checkpoint state");}
- printf("{\"status\":\"pass\",\"phase\":4,\"original_nnMain_return_pc\":\"0x%x\",\"scope\":\"all DT_INIT constructor loops completed; original nnMain prefix executed; stops at focus setup\"}\n", GAME_ADDR(0xe995c4));fflush(stdout);_exit(0);
+ printf("{\"status\":\"pass\",\"phase\":4,\"original_nnMain_return_pc\":\"0x%x\",\"scope\":\"all DT_INIT constructor loops completed; original nnMain prefix executed; stops at focus setup\"}\n", GAME_ADDR(0xe995c4));mng__exit(0, "exit-verify", "TOTK_VERIFY_STARTUP: the start check passed");
 }
 #ifndef GAME_BOTW160
 static void module_finis(void) { runtime_fail("guest exited: module finalizers not yet implemented"); }
 #endif
+#if defined(TOTK_GAME_V143) && !TARGET_OS_IPHONE
+#include "subsdk_start.h"
+extern int (*runtime_plugin_owns_instruction)(unsigned site);
+static void *plugin_game_resolve(const char *name) {
+    void *host=runtime_override(name);
+    if(host) return runtime_hle_wrap_named(host,name);
+    return runtime_symbol(name);
+}
+/* Diagnostic only. The directory is part of the verified main image. Counts
+   are callback returns, approximate when several threads hit the same site. */
+static void *trace_inline_returns(void *arg) {
+ const Module *m=arg;
+ (void)m;
+ const uint32_t *sites=exl_sites,*counts=exl_counters;
+ uint32_t n=exl_tracked;
+ if(!n||!sites||!counts)return NULL;
+ uint32_t *last=calloc(n,sizeof(uint32_t));
+ if(!last)return NULL;
+ for(unsigned round=0;;round++) {
+  for(unsigned i=0;i<n;i++) {
+   uint32_t value=__atomic_load_n(counts+i,__ATOMIC_RELAXED);
+   if(exl_disabled && exl_disabled[i])continue;
+   if(!round||value!=last[i])fprintf(stderr,"[subsdk] main+%#x %s=%u index=%u\n",sites[i]&0x7fffffff,exl_direct && exl_direct[i]?"entries":"returns",value,i);
+   last[i]=value;
+  }
+  sleep(1);
+ }
+}
+#endif
 static void boot(void) {
+#if defined(TOTK_GAME_V143) && !TARGET_OS_IPHONE
+ exl_start(&modules[0]);
+ if(getenv("TOTK_TRACE_SUBSDK") && modules[0].file_size>=80 &&
+    !memcmp(modules[0].base+modules[0].file_size-16,"MNGHOOK1",8)) {
+  pthread_t watcher;
+  need(!pthread_create(&watcher,NULL,trace_inline_returns,&modules[0]),"subsdk trace thread");
+  pthread_detach(watcher);
+ }
+#endif
  fprintf(stderr,"[totk] game version %s\n", TOTK_GAME_VERSION);
  runtime_boot_status(TOTK_UI("启动游戏运行环境","Starting the game runtime"),TOTK_UI("连接游戏代码与 macOS 系统服务","Connecting the game code to macOS system services"));
  runtime_thread_init();uint32_t main_handle=svc_thread_main_init();
@@ -603,8 +765,23 @@ static void boot(void) {
 #include <execinfo.h>
 void (*runtime_abort_hook)(void);   /* graphics layer diagnostics printed before the stack (nvn_queue_order.inc's event ring) */
 static void abort_report(int num) {
- (void)num;void *frames[64];int n=backtrace(frames,64);if(runtime_abort_hook)runtime_abort_hook();write(2,"[totk] host abort, call stack:\n",31);backtrace_symbols_fd(frames,n,2);
- signal(SIGABRT,SIG_DFL);raise(SIGABRT);
+ (void)num;crash_log_begin("abort");void *frames[64];int n=backtrace(frames,64);if(runtime_abort_hook)runtime_abort_hook();write(2,"[totk] host abort, call stack:\n",31);backtrace_symbols_fd(frames,n,2);
+ crash_log_end();signal(SIGABRT,SIG_DFL);raise(SIGABRT);
+}
+/* TOTK_EXIT_TRACE=1: an atexit handler runs on the stack of whoever called exit(), so it names the caller: the return
+   addresses on the frame chain, as module+offset or host symbol, then any guest return addresses further up the stack
+   (Tears of the Kingdom NS2 boot-8 ended through exit() with no message and no crash report). Off by default. */
+static void exit_trace(void) {
+ uint64_t fp=(uint64_t)__builtin_frame_address(0),start=fp;char name[64]="";pthread_getname_np(pthread_self(),name,sizeof name);
+ fprintf(stderr,"[totk] exit() on thread \"%s\"; frame chain:\n",name);
+ for(unsigned i=0;i<64&&fp&&!(fp&7);i++){
+  uint64_t pair[2];mach_vm_size_t got=0;char where[112];
+  if(mach_vm_read_overwrite(mach_task_self(),fp,sizeof pair,(uintptr_t)pair,&got)!=KERN_SUCCESS||got!=sizeof pair)break;
+  uint64_t lr=pair[1]&0x0000ffffffffffffULL;   /* a signed return address keeps its pointer in the low 48 bits */
+  runtime_describe_address(lr,where,sizeof where);fprintf(stderr,"[totk]   #%u %s\n",i,where);
+  if(pair[0]<=fp)break;fp=pair[0];
+ }
+ runtime_scan_guest_stack(start);
 }
 #if !TARGET_OS_IPHONE
 #include <limits.h>
@@ -622,6 +799,9 @@ int runtime_app_mode(void){
 int runtime_app_mode(void){return 0;}
 #endif
 int main(int argc,char **argv) {
+#if defined(TOTK_GAME_V143) && !TARGET_OS_IPHONE
+ if(argc==2&&!strcmp(argv[1],"--plugin-init"))return exl_service();
+#endif
 #if !TARGET_OS_IPHONE
  if(runtime_app_mode()){char **boot=NULL;int r=runtime_app_launch(argc,argv,&boot);if(r>=0)return r;argc=3;argv=boot;runtime_input_file_start();}
 #endif
@@ -631,22 +811,69 @@ int main(int argc,char **argv) {
  if(strcmp(argv[2],"boot"))setenv("TOTK_PROBE_GPU","1",1);   /* standalone probes submit GPU work; the game does not unless TOTK_GPU_ALLOW_SUBMIT=1 */
  else unsetenv("TOTK_PROBE_GPU");need(sysconf(_SC_PAGESIZE)==0x4000,"expected 16KB Apple pages");
  struct sigaction a={0};a.sa_sigaction=crash;a.sa_flags=SA_SIGINFO|SA_ONSTACK;sigemptyset(&a.sa_mask);
- sigaction(SIGSEGV,&a,NULL);sigaction(SIGBUS,&a,NULL);sigaction(SIGILL,&a,NULL);sigaction(SIGTRAP,&a,NULL);
+ crash_log_start();sigaction(SIGSEGV,&a,NULL);sigaction(SIGBUS,&a,NULL);sigaction(SIGILL,&a,NULL);sigaction(SIGTRAP,&a,NULL);
  {struct sigaction ab={0};ab.sa_handler=abort_report;ab.sa_flags=SA_ONSTACK;sigemptyset(&ab.sa_mask);sigaction(SIGABRT,&ab,NULL);}
+ if(getenv("TOTK_EXIT_TRACE"))atexit(exit_trace);
  for(unsigned i=0;i<8;i++)need(pthread_key_create(&runtime_keys[i],NULL)==0&&runtime_keys[i]!=0,"allocate Darwin key");
  runtime_hle_stack_init((uint64_t)runtime_keys[4]*8);
  need(pthread_key_create(&environment_key,environment_destroy)==0,"thread environment key");
  load_tables();
  for(unsigned i=0;i<NM;i++)map_module(&modules[i],argv[1]);
+#if defined(TOTK_GAME_V143) && !TARGET_OS_IPHONE
+ int has_plugins=modules[0].file_size>=96 && !memcmp(modules[0].base+modules[0].file_size-16,"MNGHOOK1",8);
+ if(has_plugins && !strcmp(argv[2],"export-ios")) runtime_fail("rebuild without native plugins for iOS");
+ if(has_plugins && !strcmp(argv[2],"boot")) {
+  for(unsigned i=0;i<NM;i++) {
+   Module *m=&modules[i];
+   int owner=!strcmp(m->name,"subsdk0")?10:!strcmp(m->name,"sdk")?11:!strcmp(m->name,"main")?12:0;
+   if(owner) exl_regions[owner]=(ExlRegion){m->base,m->data_off,owner==12?EXL_SIZE:m->key_off};
+  }
+  exl_tls_key=runtime_keys[1]; exl_tlr_key=runtime_keys[2];
+  exl_game_resolve=plugin_game_resolve;
+  static const char *const sdk_names[]={
+#define EXL_SDK(sym) #sym,
+#include "subsdk_sdk.def"
+#undef EXL_SDK
+  };
+  unsigned n=sizeof sdk_names/sizeof *sdk_names,found=0;
+  for(unsigned k=0;k<n;k++) {
+   void *fn=plugin_game_resolve(sdk_names[k]);
+   exl_imports[EXL_NIMPORT-n+k]=(uintptr_t)fn;
+   found+=fn!=NULL;
+  }
+  if(getenv("TOTK_TRACE_SUBSDK"))fprintf(stderr,"[plugin-sdk] resolved %u/%u gameplay imports\n",found,n);
+  exl_prepare(&modules[0]);
+  runtime_plugin_owns_instruction=exl_owns_instruction;
+ }
+#endif
+#ifdef GAME_LOADS_NRO
+ runtime_rewritten_dir=argv[1];
+#endif
  for(unsigned i=0;i<NM;i++)relocate(&modules[i]);
+#if defined(TOTK_GAME_V143) && !TARGET_OS_IPHONE
+ exl_apply_data(&modules[0]);
+#endif
+ for(unsigned i=0;i<NM;i++)if(modules[i].interposed)fprintf(stderr,"[loader] %s: %u references bound to an earlier module's definition, as rtld binds them (first: %s)\n",
+  modules[i].name,modules[i].interposed,modules[i].first_interposed);
+#ifdef GAME_LOADS_NRO
+ lazy_ready();
+#endif
+#if (defined(GAME_TOTK) || defined(GAME_BOTW) || defined(GAME_TOTK2) || defined(GAME_BOTW2)) && !TARGET_OS_IPHONE
+ /* cheats.c: which words of main the runtime's own patches change (a cheat may not write those), a game start only */
+ for(unsigned i=0;i<NM;i++)if(!strcmp(modules[i].name,"main")){if(!strcmp(argv[2],"boot"))runtime_cheats_snapshot(&modules[i]);runtime_game_patches(&modules[i]);if(!strcmp(argv[2],"boot"))runtime_cheats_patched(&modules[i]);}
+#else
  for(unsigned i=0;i<NM;i++)if(!strcmp(modules[i].name,"main"))runtime_game_patches(&modules[i]);
+#endif
 #if !TARGET_OS_IPHONE
  if(!strcmp(argv[2],"export-ios")){const char *out=getenv("TOTK_EXPORT_IOS");need(out!=NULL,"export-ios needs TOTK_EXPORT_IOS=<dir>");export_ios_text(argv[1],out);return 0;}
  if(!strcmp(argv[2],"pipeline-archive"))return mtl_pipeline_archive_tool(argc-3,argv+3);   // packaging: the device's pipelines made on the Mac (ios/tools/build_ipa.py)
 #endif
  verify_identity(!strcmp(argv[2],"probe-identity-negative"));
  for(unsigned i=0;i<NM;i++){seal(&modules[i]);check_permissions(&modules[i]);}
-#if defined(TOTK_GAME_V143) && !TARGET_OS_IPHONE
+#if (defined(GAME_TOTK) || defined(GAME_BOTW) || defined(GAME_TOTK2) || defined(GAME_BOTW2)) && !TARGET_OS_IPHONE
+ if(!strcmp(argv[2],"boot"))runtime_cheats_start();   /* cheats.c: the cheat file of this build, its thread */
+#endif
+#if (defined(TOTK_GAME_V143) || defined(GAME_TOTK2)) && !TARGET_OS_IPHONE
  if(!strcmp(argv[2],"probe-quest-fov")){extern void runtime_totk_projection_probe(void);runtime_totk_projection_probe();return 0;}
 #endif
 #ifdef GAME_BOTW
@@ -655,5 +882,5 @@ int main(int argc,char **argv) {
  if(!strcmp(argv[2],"probe-vr-resolution")){extern void runtime_vr_resolution_probe(void);runtime_vr_resolution_probe();return 0;}
 #endif
 #endif
- if(!strcmp(argv[2],"probe-gpu-vr-ui-layout")||!strcmp(argv[2],"probe-gpu-visibility")||!strcmp(argv[2],"probe-gpu-writeback")||!strcmp(argv[2],"probe-gpu-sampler-border")||!strcmp(argv[2],"probe-gpu-pool-retire")||!strcmp(argv[2],"probe-gpu-tex-slots")||!strcmp(argv[2],"probe-gpu-arg-epoch")||!strcmp(argv[2],"probe-gpu-anomaly")||!strcmp(argv[2],"probe-gpu-vertex-streams")||!strcmp(argv[2],"probe-gpu-vin")||!strcmp(argv[2],"probe-gpu-fout")||!strcmp(argv[2],"probe-gpu-pipeline-archive")||!strcmp(argv[2],"probe-gpu-layer-merge")||!strcmp(argv[2],"probe-gpu-cube-merge")||!strcmp(argv[2],"probe-gpu-texture-retire")||!strcmp(argv[2],"probe-gpu-texels-region")||!strcmp(argv[2],"probe-gpu-linear-rt")||!strcmp(argv[2],"probe-gpu-storage-view")||!strcmp(argv[2],"probe-gpu-compressed-alias")||!strcmp(argv[2],"probe-gpu-upload-batch")||!strcmp(argv[2],"probe-gpu-ds-clear")||!strcmp(argv[2],"probe-gpu-ub-rename")||!strcmp(argv[2],"probe-gpu-ubo-snapshot")||!strcmp(argv[2],"probe-gpu-drv-c0")||!strcmp(argv[2],"probe-gpu-dispatch-chain")||!strcmp(argv[2],"probe-gpu-copy-alias")||!strcmp(argv[2],"probe-gpu-srgb-view")||!strcmp(argv[2],"probe-gpu-depth-output"))runtime_gpu_path_probe(argv[2]);else if(!strcmp(argv[2],"probe-memory"))runtime_memory_probe();else if(!strcmp(argv[2],"probe-gfx"))runtime_gfx_probe(0);else if(!strcmp(argv[2],"probe-vpool"))runtime_vpool_probe();else if(!strcmp(argv[2],"probe-gpu-widen")||!strcmp(argv[2],"probe-gpu-blockrt")||!strcmp(argv[2],"probe-gpu-midclear")||!strcmp(argv[2],"probe-gpu-winding")||!strcmp(argv[2],"probe-gpu-tile"))runtime_gpu_path_probe(argv[2]);else if(!strcmp(argv[2],"probe-audio"))runtime_audio_probe();else if(!strcmp(argv[2],"probe-gfx-negative"))runtime_gfx_probe(1);else if(!strcmp(argv[2],"probe"))probe();else if(!strcmp(argv[2],"probe-fs"))runtime_fs_probe();else if(!strcmp(argv[2],"seed-shaders")){if(argc<4)runtime_fail("seed-shaders needs the corpus: <modules> seed-shaders <corpus.bin> (scripts/ns2_shader_corpus.py)");runtime_shader_seed(argv[3],argc>4?argv[4]:NULL);}else if(!strcmp(argv[2],"probe-swkbd"))runtime_swkbd_probe();else if(!strcmp(argv[2],"probe-save"))runtime_save_probe();else if(!strcmp(argv[2],"boot")){if(getenv("TOTK_VERIFY_STARTUP")||getenv("TOTK_HEADLESS"))boot();else runtime_front_run(boot);}else runtime_fail("unknown mode");return 0;
+ if(!strcmp(argv[2],"probe-gpu-vr-ui-layout")||!strcmp(argv[2],"probe-gpu-visibility")||!strcmp(argv[2],"probe-gpu-writeback")||!strcmp(argv[2],"probe-gpu-sampler-border")||!strcmp(argv[2],"probe-gpu-pool-retire")||!strcmp(argv[2],"probe-gpu-tex-slots")||!strcmp(argv[2],"probe-gpu-arg-epoch")||!strcmp(argv[2],"probe-gpu-anomaly")||!strcmp(argv[2],"probe-gpu-vertex-streams")||!strcmp(argv[2],"probe-gpu-vin")||!strcmp(argv[2],"probe-gpu-fout")||!strcmp(argv[2],"probe-gpu-pipeline-archive")||!strcmp(argv[2],"probe-gpu-layer-merge")||!strcmp(argv[2],"probe-gpu-cube-merge")||!strcmp(argv[2],"probe-gpu-texture-retire")||!strcmp(argv[2],"probe-gpu-texels-region")||!strcmp(argv[2],"probe-gpu-linear-rt")||!strcmp(argv[2],"probe-gpu-storage-view")||!strcmp(argv[2],"probe-gpu-compressed-alias")||!strcmp(argv[2],"probe-gpu-reg-follow")||!strcmp(argv[2],"probe-gpu-upload-batch")||!strcmp(argv[2],"probe-gpu-ds-clear")||!strcmp(argv[2],"probe-gpu-ub-rename")||!strcmp(argv[2],"probe-gpu-ubo-snapshot")||!strcmp(argv[2],"probe-gpu-drv-c0")||!strcmp(argv[2],"probe-gpu-dispatch-chain")||!strcmp(argv[2],"probe-gpu-copy-alias")||!strcmp(argv[2],"probe-gpu-srgb-view")||!strcmp(argv[2],"probe-gpu-depth-output"))runtime_gpu_path_probe(argv[2]);else if(!strcmp(argv[2],"probe-memory"))runtime_memory_probe();else if(!strcmp(argv[2],"probe-gfx"))runtime_gfx_probe(0);else if(!strcmp(argv[2],"probe-vpool"))runtime_vpool_probe();else if(!strcmp(argv[2],"probe-gpu-widen")||!strcmp(argv[2],"probe-gpu-blockrt")||!strcmp(argv[2],"probe-gpu-midclear")||!strcmp(argv[2],"probe-gpu-winding")||!strcmp(argv[2],"probe-gpu-tile"))runtime_gpu_path_probe(argv[2]);else if(!strcmp(argv[2],"probe-audio"))runtime_audio_probe();else if(!strcmp(argv[2],"probe-gfx-negative"))runtime_gfx_probe(1);else if(!strcmp(argv[2],"probe"))probe();else if(!strcmp(argv[2],"probe-fs"))runtime_fs_probe();else if(!strcmp(argv[2],"seed-shaders")){if(argc<4)runtime_fail("seed-shaders needs the corpus: <modules> seed-shaders <corpus.bin> (scripts/ns2_shader_corpus.py)");runtime_shader_seed(argv[3],argc>4?argv[4]:NULL);}else if(!strcmp(argv[2],"probe-swkbd"))runtime_swkbd_probe();else if(!strcmp(argv[2],"probe-save"))runtime_save_probe();else if(!strcmp(argv[2],"boot")){if(getenv("TOTK_VERIFY_STARTUP")||getenv("TOTK_HEADLESS"))boot();else runtime_front_run(boot);}else runtime_fail("unknown mode");return 0;
 }

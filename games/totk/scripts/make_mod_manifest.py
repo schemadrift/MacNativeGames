@@ -4,9 +4,17 @@
 
 The mod folder holds the replacement files under their RomFS paths (for example Sound/Resource/Stream/Dm_OP_0001.bwav).
 A path the app replaces itself (its romfs-patches and the 2K romfs-patches-out overlays) is left out with a line
-saying so: both overlays cannot be loaded, and for the heap table the line says whether the app's 2K overlay already
-carries the mod's heap sizes (build_app.py chains them with --mod). --exclude leaves out further paths; Windows and macOS
-droppings (desktop.ini, Thumbs.db, .DS_Store) are skipped.
+saying so: both overlays cannot be loaded. The heap table those output overlays replace (System/HeapSize/...HeapDef) is
+the exception when the mod changes it: with --app its sizes go to the folder's .heap (heap_tables): the mod's table for
+the game without an output overlay, and for each of the app's output overlays the mod's table with that overlay's
+growth of the two 2K heaps; runtime/romfs.c loads them in place of the app's. Before, the mod's heap sizes were lost
+unless the app was built with --mod, and Weapons of Legend Redux, which needs a bigger RSDB heap, crashed 3 s in (#2551).
+A mod whose fonts need more memory than the game's gets a .heap too, with a bigger "UI" heap (font_growth): the game's own
+has 16 KB left with the English fonts, and the game ends a second in when it is too small (crash reports 1454-1457).
+--exclude leaves out further paths; Windows and macOS droppings (desktop.ini, Thumbs.db, .DS_Store) are skipped.
+With --app, when the player has a texture pack installed (scripts/install_texture_pack.py) and the mod brings a resource
+size table, or needs heap sizes, too, the two's are merged into the folder's .texture-pack (pack_tables, pack_heap_tables),
+which the game reads while the pack is on.
 Each line of the manifest names a path, the replacement's size and SHA-256 and the original's SHA-256; the game checks
 all of them at start, so a mod made for another game version stops the start instead of loading. A file the RomFS lacks
 is added (its original's SHA-256 is "-"), unless a RomFS path differs from it only in case: that is a misspelt
@@ -31,12 +39,14 @@ import argparse
 from collections import namedtuple
 import fnmatch
 import hashlib
+import os
 from pathlib import Path
 import struct
 import sys
 
 VERSIONS = ('v0', 'v121', 'v143')
-APP_VERSIONS = VERSIONS + ('botw160', 'botw190')   # the folders an app's RomFS can sit in (VERSIONS: Tears of the Kingdom only)
+APP_VERSIONS = VERSIONS + ('botw160', 'botw190', 'tk2', 'bw2')   # the folders an app's RomFS can sit in (VERSIONS: Tears of the Kingdom only;
+# tk2 / bw2: the Nintendo Switch 2 Editions, the Switch 1 game's data with their own platform's files beside them)
 CHUNK = 8 << 20
 # Windows/macOS droppings that mod managers (TKMM, Ryujinx output folders) leave in a RomFS tree: never a game file.
 JUNK = {'desktop.ini', 'thumbs.db', '.ds_store'}
@@ -47,6 +57,11 @@ IMAGE_DIR = None   # the folder of romfs.bin when it is not beside the index: --
 
 def image_file(romfs):
     return (IMAGE_DIR or romfs)/'romfs.bin'
+
+
+def _read_romfs_index(romfs):
+    img = image_file(romfs)
+    return read_index(romfs/'runtime-index.bin', image_size=img.stat().st_size if img.is_file() else None)
 
 
 def app_image_dir(app, version):
@@ -60,15 +75,22 @@ def app_image_dir(app, version):
         info = {}
     chosen = subprocess.run(['defaults', 'read', info['CFBundleIdentifier'], f'MNGGameDataFolder.{version}'], capture_output=True,
                             text=True).stdout.strip() if info.get('CFBundleIdentifier') else ''
-    game = 'BotW' if version.startswith('botw') else 'TOTK'
-    folders = [Path(f) for f in (chosen, info.get('MNGGameDataFolder')) if f]
+    game = ('BotW' if version.startswith('botw') else
+            'BotW2' if version == 'bw2' else
+            'TOTK2' if version == 'tk2' else 'TOTK')
+    explicit = [Path(f) for f in (chosen, info.get('MNGGameDataFolder')) if f]
+    folders = list(explicit)
     folders.append(Path.home()/f'Library/Application Support/MacNativeGames/{game}/GameData')
     places = [place for folder in folders for place in (folder/version, folder)]
+    if version == 'tk2' and not explicit:
+        legacy = Path.home()/'Library/Application Support/MacNativeGames/TOTK/GameData'/version
+        if not (places[0]/'romfs.bin').is_file() and (legacy/'romfs.bin').is_file():
+            places.append(legacy)
     return next((place for place in places if (place/'romfs.bin').is_file()), places[0])
 
 # What manifest() finds in a mod folder, read by name: a caller that only needs the lines does not break when a field is
 # added, and a caller can leave the writing to write_manifest().
-Manifest = namedtuple('Manifest', 'lines same added misspelt excluded taken')
+Manifest = namedtuple('Manifest', 'lines same added misspelt excluded taken heap', defaults=(None,))
 Manifest.__doc__ = """The manifest of one mod folder.
 
     lines      the manifest.tsv lines, one per path the mod replaces or adds
@@ -76,19 +98,33 @@ Manifest.__doc__ = """The manifest of one mod folder.
     added      paths the RomFS does not have (the new files the mod brings)
     misspelt   (mod path, the RomFS path that differs only in case) pairs
     excluded   paths left out by an --exclude pattern
-    taken      path -> the app's own replacement of it, for paths the app replaces itself"""
+    taken      path -> the app's own replacement of it, for paths the app replaces itself
+    heap       the heap table's path when the mod changes it (its sizes go to HEAP_FOLDER, heap_tables), else None"""
 
 
-def read_index(path):
+def read_index(path, image_size=None):
     """RomFS path -> (offset, size) from runtime-index.bin (scripts/prepare_romfs_backend.py writes it)."""
-    data = path.read_bytes()
+    data = Path(path).read_bytes()
+    if len(data) < 24:
+        raise ValueError(f'{path}: truncated RomFS index header')
     magic, count, strings = struct.unpack_from('<8sQQ', data, 0)
-    if magic != b'TOTKRFS1' or strings != 24 + count*24 or strings > len(data):
+    if magic != b'TOTKRFS1' or count >= 1_000_000 or strings != 24 + count*24 or strings > len(data):
         raise ValueError(f'{path}: not a RomFS index')
+    string_bytes = len(data) - strings
     files = {}
     for i in range(count):
         offset, size, name, length = struct.unpack_from('<QQII', data, 24 + i*24)
-        files[data[strings+name:strings+name+length-1].decode()] = (offset, size)
+        if name >= string_bytes or length < 2 or length > string_bytes - name:
+            raise ValueError(f'{path}: RomFS index name out of bounds')
+        raw = data[strings+name:strings+name+length]
+        if raw[-1] != 0 or b'\0' in raw[:-1]:
+            raise ValueError(f'{path}: RomFS index name not NUL-terminated')
+        key = raw[:-1].decode('utf-8')
+        if key in files:
+            raise ValueError(f'{path}: duplicate RomFS index entry {key}')
+        if image_size is not None and (offset > image_size or size > image_size - offset):
+            raise ValueError(f'{path}: RomFS entry {key} exceeds image size')
+        files[key] = (offset, size)
     return files
 
 
@@ -104,7 +140,37 @@ def sha256_range(handle, offset, size):
     return digest.hexdigest()
 
 
+def original_file(romfs, index, name):
+    """A file of the game's RomFS, whole."""
+    offset, size = index[name]
+    with image_file(romfs).open('rb') as image:
+        image.seek(offset)
+        data = image.read(size)
+    if len(data) != size:
+        raise ValueError('RomFS image ends early')
+    return data
+
+
+def zstd_dictionaries(romfs, index):
+    """{ID: dictionary}: the zstd dictionaries many of the game's files are compressed with (Pack/ZsDic.pack.zs)."""
+    from compression import zstd                       # Python 3.14
+    from make_romfs_patches import sarc_members
+    pack = zstd.decompress(original_file(romfs, index, 'Pack/ZsDic.pack.zs'))
+    found = [zstd.ZstdDict(pack[lo:hi]) for lo, hi in sarc_members(pack).values()]
+    return {dictionary.dict_id: dictionary for dictionary in found}
+
+
+def unpacked(raw, dictionaries):
+    """What a compressed file of the game or a mod holds, read with the dictionary it names."""
+    from compression import zstd
+    wanted = zstd.get_frame_info(raw).dictionary_id
+    if wanted and wanted not in dictionaries:
+        raise ValueError('compressed with a zstd dictionary the game does not have')
+    return zstd.decompress(raw, zstd_dict=dictionaries[wanted] if wanted else None)
+
+
 HEAPDEF = 'System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs'
+MIB = 1 << 20
 
 
 def app_overlays(app, version):
@@ -176,18 +242,298 @@ def heapdef_carried(mod_file, app_file):
     return not extra or (len(extra) == len(TWO_K) and len(set(extra.values())) == 1 and next(iter(extra.values())) > 0)
 
 
-def manifest(mod, romfs, excludes=(), app_replaced=None, merged=None):
+HEAP_FOLDER = '.heap'               # in the mod folder (a dot folder: no RomFS path, never in the manifest): heap_tables
+APP_MANIFEST = 'app-manifest.tsv'   # in each of its output overlays: the manifest of the app's overlay it was made from
+
+
+def app_output_overlays(app, version):
+    """The app's output overlays, sorted: extracted/<version>/romfs-patches-out/<w>x<h>[-scene-<sw>x<sh>] (made by
+    scripts/make_output_res_overlay.py; runtime/romfs.c loads the one of the player's output and scene size)."""
+    if not app:
+        return []
+    root = Path(app)/'Contents/Resources/totk/extracted'/version/'romfs-patches-out'
+    return sorted(manifest.parent for manifest in root.glob('*/manifest.tsv'))
+
+
+def manifest_rows(text):
+    """The rows (path, size, SHA-256, the original's SHA-256) of a manifest.tsv."""
+    return [tuple(line.split('\t')) for line in text.splitlines() if line and not line.startswith('#')]
+
+
+def overlay_rows(folder):
+    """manifest_rows of an overlay folder."""
+    return manifest_rows((folder/'manifest.tsv').read_text())
+
+
+def is_heap_table(name):
+    """System/HeapSize/<platform>.HeapDef.byml.zs: Product.Nin_NX_NVN, or Product.Nin_Ounce_NVN2 for the Nintendo Switch 2
+    Edition, the file scripts/make_output_res_overlay.py replaces."""
+    return name.startswith('System/HeapSize/') and name.endswith('.HeapDef.byml.zs')
+
+
+def app_heap_table(app, version):
+    """The heap table the app's output overlays replace, or None when they replace none (Breath of the Wild sizes its heaps
+    in its code; no output overlay). Raises ValueError when they replace two."""
+    names = {row[0] for folder in app_output_overlays(app, version) for row in overlay_rows(folder) if is_heap_table(row[0])}
+    if len(names) > 1:
+        raise ValueError(f'the app\'s output overlays replace {len(names)} heap tables ({", ".join(sorted(names))})')
+    return next(iter(names), None)
+
+
+def font_growth(mod, romfs, found, heap, version):
+    """How much bigger the game's "UI" heap has to be for the mods' fonts, in KiB, and a line for every font archive that
+    cannot be read (the mod is not refused: the game may read what this tool does not).
+
+    Every language has a font archive, and the game reads one: what counts is the one that takes most above the game's own
+    of the same name (font_memory.py). In whole MiB, for the rest of that heap is not counted here; the game cuts the heap
+    to what it has used once the fonts are in, so too much costs nothing. `found`: the mods' Manifest; `heap`:
+    app_heap_table, which names the platform whose files the game reads (the Nintendo Switch 2 Edition's RomFS holds the
+    other one's fonts too)."""
+    if not heap:
+        return 0, []
+    pattern = f'Font/Font*.{heap.split(".")[1]}.bfarc.zs'
+    names = [name for name, _, _, original in manifest_rows('\n'.join(found.lines))
+             if original != '-' and fnmatch.fnmatchcase(name, pattern)]
+    if not names:
+        return 0, []
+    from compression import zstd                       # Python 3.14
+    from font_memory import ENGINES, font_memory
+    index, engines = _read_romfs_index(romfs), ENGINES.get(version, 3)
+    dictionaries = zstd_dictionaries(romfs, index)
+    most, unread = 0, []
+    for name in names:
+        try:
+            own, theirs = (font_memory(unpacked(raw, dictionaries), engines)
+                           for raw in (original_file(romfs, index, name), (mod/name).read_bytes()))
+        except (ValueError, zstd.ZstdError) as error:
+            unread.append(f'{name}: how much memory these fonts need is not known ({error}); if the game ends a second after '
+                          'its start, play without them')
+            continue
+        most = max(most, theirs - own)
+    return -(-most // MIB)*1024, unread
+
+
+def with_ui_heap(table, kib):
+    """A heap table (decompressed) whose "UI" heap has at least `kib` KiB."""
+    from texture_pack_tables import heap_size_fields
+    at = heap_size_fields(table)['UI']
+    if struct.unpack_from('<i', table, at)[0] >= kib:
+        return table
+    return table[:at] + struct.pack('<i', kib) + table[at + 4:]
+
+
+def heap_overlay(folder, heap, raw, original_sha):
+    """An overlay folder with one file, the heap table: {path: bytes}."""
+    row = f'{heap}\t{len(raw)}\t{hashlib.sha256(raw).hexdigest()}\t{original_sha}\n'
+    return {f'{folder}/{heap}': raw, f'{folder}/manifest.tsv': (MANIFEST_HEADER + row).encode()}
+
+
+def heap_tables(mod, app, version, romfs, found, heap, fonts=0):
+    """What mod/HEAP_FOLDER holds for mods (found, their Manifest) that change the heap table `heap` (app_heap_table), or
+    whose fonts need a "UI" heap that is `fonts` KiB bigger than the game's (font_growth): {path below it: bytes}; {} for
+    any other.
+
+    heap-default/ holds the mods' table (the game's own when they change none), with room for the fonts: the game reads it
+    when no output overlay applies. romfs-patches-out/<mode>/ holds, for each of the app's output overlays, that table with
+    its two 2K heaps grown by as much as the app's table of that mode grows them (texture_pack_tables.resolution_heap, as
+    for a texture pack), which is the app's own table when the mods change none or the app was built on theirs (build_app.py
+    --mod); and APP_MANIFEST, a copy of the manifest of the app's overlay it was made from. runtime/romfs.c loads these in
+    place of the app's overlays, and stops, saying so, when the app's overlay of the player's size is no longer that one
+    (another build of the app). Each folder's manifest.tsv names the RomFS original. Raises ValueError when one of the app's
+    overlays holds more than the heap table (the game would lose the rest; install_texture_pack.py refuses it too) or does
+    not match its manifest, grows another heap too (an app built with --mod pointing at another mod), or the mods' table
+    lacks a heap that has to grow."""
+    if not found.heap and not fonts:
+        return {}
+    from compression import zstd                       # Python 3.14
+    from texture_pack_tables import resolution_heap
+    original_raw = original_file(romfs, _read_romfs_index(romfs), heap)
+    original_sha = hashlib.sha256(original_raw).hexdigest()
+    mod_raw = (mod/heap).read_bytes() if found.heap else original_raw
+    original, table = zstd.decompress(original_raw), zstd.decompress(mod_raw)
+
+    def roomy(table):
+        return with_ui_heap(table, heap_sizes(original)['UI'] + fonts) if fonts else table
+
+    try:
+        fitted = roomy(table)
+        files = heap_overlay('heap-default', heap, mod_raw if fitted == table else zstd.compress(fitted, level=19), original_sha)
+        for folder in app_output_overlays(app, version):
+            raw = (folder/heap).read_bytes() if (folder/heap).is_file() else b''
+            if overlay_rows(folder) != [(heap, str(len(raw)), hashlib.sha256(raw).hexdigest(), original_sha)]:
+                raise ValueError(f'{folder}: expected an overlay of the heap table only, matching its manifest.tsv and made '
+                                 'from this RomFS')
+            grown = zstd.decompress(raw)
+            if found.heap and not heapdef_carried(mod/heap, folder/heap):
+                try:
+                    grown = resolution_heap(original, table, grown)
+                except ValueError as error:
+                    raise ValueError(f'the app\'s {folder.name} overlay: {error} (built with --mod pointing at another mod? '
+                                     'build it again without --mod, or with this mod)') from None
+            mode = f'romfs-patches-out/{folder.name}'
+            files |= heap_overlay(mode, heap, zstd.compress(roomy(grown), level=19), original_sha)
+            files[f'{mode}/{APP_MANIFEST}'] = (folder/'manifest.tsv').read_bytes()
+    except KeyError as missing:
+        raise ValueError(f'the mod\'s heap table has no {missing.args[0]} heap, which has to grow') from None
+    return files
+
+
+PACK_FOLDER = '.texture-pack'            # in the mod folder, beside HEAP_FOLDER: pack_tables
+PACK_PATH = 'texture-pack-path.txt'      # in the game's data folder: the folder of the player's installed texture pack
+MADE_FROM = 'made-from.tsv'              # in PACK_FOLDER: which two tables its one was made from
+PACK_HEAP = 'heap'                       # in PACK_FOLDER: the folders of HEAP_FOLDER, merged with the pack's (pack_heap_tables)
+
+
+def installed_pack(version):
+    """The folder of the texture pack the player installed (scripts/install_texture_pack.py), from PACK_PATH as
+    runtime/romfs.c reads it (runtime_texture_pack_path); None when there is none, and for a game without that option
+    (runtime_texture_pack_choice: Tears of the Kingdom and its Switch 2 Edition have it). Its disk may be disconnected:
+    pack_is_there."""
+    if version not in (*VERSIONS, 'tk2'):
+        return None
+    game = 'TOTK2' if version == 'tk2' else 'TOTK'
+    try:
+        pack = Path((Path.home()/'Library/Application Support/MacNativeGames'/game/PACK_PATH).read_text().strip())
+    except (OSError, UnicodeDecodeError):
+        return None
+    return pack if pack.is_absolute() else None
+
+
+def pack_is_there(pack):
+    return pack is not None and (pack/'manifest.tsv').is_file()
+
+
+def pack_sources(found, pack):
+    """The resource size table that the mods (found, their Manifest) and the texture pack (its folder, or None) both replace:
+    (path, the pack's SHA-256, the mods', the original's), or None. A pack made for another version of the game names another
+    original, and is none: the game says so itself when the pack is on."""
+    if not pack_is_there(pack):
+        return None
+    rows = {row[0]: row for row in overlay_rows(pack) if row[0].startswith('System/Resource/ResourceSizeTable.')}
+    for name, _, sha, original in (line.split('\t') for line in found.lines):
+        if name in rows and rows[name][3] == original:
+            return name, rows[name][2], sha, original
+    return None
+
+
+def pack_made_from(sources):
+    """MADE_FROM's text for pack_sources; runtime/romfs_heap.h romfs_pack_merged compares it whole."""
+    return '\t'.join(sources[:3]) + '\n' if sources else None
+
+
+def pack_tables(mod, romfs, sources, pack):
+    """What mod/PACK_FOLDER holds: {path below it: bytes}, {} without `sources` (pack_sources). The one table of the texture
+    pack and the mods, each record at its larger size, as the Mods page merges the tables of several mods (#2510): the game
+    reads a single table, the pack's knows the sizes of its textures and the mods' those of their files. The game reads it
+    in place of both while the pack is on, and only while MADE_FROM names the two it has (crash report 1333: a player with
+    both had a game that ended at the start, "two overlays replace the same file"). Raises ValueError when the pack's table
+    is not the one its manifest names, or a table cannot be read."""
+    if not sources:
+        return {}
+    name, pack_sha, _, original_sha = sources
+    raw = (pack/name).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != pack_sha:
+        raise ValueError(f'{pack/name} is not the file its manifest.tsv names; install the texture pack again')
+    # the checkout: a build runs this from the copy of the scripts in its work folder and names it (tools/deps)
+    sys.path.append(os.environ.get('MNG_REPO') or str(Path(__file__).resolve().parents[3]))
+    try:
+        from tools.builder import restbl_merge
+    except ImportError:
+        raise ValueError('this copy of the script cannot merge the texture pack\'s size table with the mods\'; run '
+                         'games/totk/scripts/make_mod_manifest.py of the source folder the app was built from') from None
+    original = original_file(romfs, _read_romfs_index(romfs), name)
+    try:
+        merged = restbl_merge.merge(original, [raw, (mod/name).read_bytes()])
+    except restbl_merge.TableError as error:
+        raise ValueError(f'{name}: the texture pack\'s and the mods\' cannot be merged: {error}') from None
+    row = f'{name}\t{len(merged)}\t{hashlib.sha256(merged).hexdigest()}\t{original_sha}\n'
+    return {name: merged, 'manifest.tsv': (MANIFEST_HEADER + row).encode(), MADE_FROM: pack_made_from(sources).encode()}
+
+
+def pack_heap_tables(tables, pack, heap):
+    """What mod/PACK_FOLDER holds for mods with heap tables of their own (`tables`: heap_tables) and a texture pack, which
+    has its own too: {path below it: bytes}, {} when one of the two has none. The game reads one table: in each of
+    HEAP_FOLDER's folders the pack's, every heap at the larger of the two sizes; and APP_MANIFEST, a copy of the pack's
+    manifest there, by which runtime/romfs.c sees that it is still the pack it was made from. A pack made for another
+    version of the game names another original, and is none, as for pack_sources. Raises ValueError when a table of the pack
+    is not the one its manifest names."""
+    if not tables or not pack_is_there(pack):
+        return {}
+    from compression import zstd                       # Python 3.14
+    from texture_pack_tables import fit_heapdef
+    files = {}
+    for folder in [name.removesuffix(f'/{heap}') for name in tables if name.endswith(f'/{heap}')]:
+        if not (pack/folder/'manifest.tsv').is_file():
+            continue                                   # an output size the app got since the pack was installed: the game says so
+        original_sha = manifest_rows(tables[f'{folder}/manifest.tsv'].decode())[0][3]
+        rows, raw = overlay_rows(pack/folder), (pack/folder/heap).read_bytes()
+        if rows and rows[0][3] != original_sha:
+            return {}
+        if rows != [(heap, str(len(raw)), hashlib.sha256(raw).hexdigest(), original_sha)]:
+            raise ValueError(f'{pack/folder/heap} is not the file its manifest.tsv names; install the texture pack again')
+        merged, _ = fit_heapdef(zstd.decompress(raw), zstd.decompress(tables[f'{folder}/{heap}']))
+        files |= heap_overlay(f'{PACK_HEAP}/{folder}', heap, zstd.compress(merged, level=19), original_sha)
+        files[f'{PACK_HEAP}/{folder}/{APP_MANIFEST}'] = (pack/folder/'manifest.tsv').read_bytes()
+    return files
+
+
+def tables_held(folder):
+    """{path below a folder: bytes} of the files in it, {} when there is none."""
+    if not folder.is_dir():
+        return {}
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in sorted(folder.rglob('*')) if p.is_file()}
+
+
+def heap_tables_held(mod):
+    """What mod/HEAP_FOLDER holds now."""
+    return tables_held(mod/HEAP_FOLDER)
+
+
+def pack_tables_stale(mod, found, pack, tables, heap):
+    """Whether mod/PACK_FOLDER is no longer what pack_tables and pack_heap_tables (`tables`, `heap`) would write: the pack or
+    the mods changed since. A pack whose disk is not connected has not changed (and the game cannot read it either)."""
+    if pack and not pack_is_there(pack):
+        return False
+    held = mod/PACK_FOLDER/MADE_FROM
+    if (held.read_text() if held.is_file() else None) != pack_made_from(pack_sources(found, pack)):
+        return True
+    heaps = tables_held(mod/PACK_FOLDER/PACK_HEAP)
+    return {f'{PACK_HEAP}/{name}': data for name, data in heaps.items()} != pack_heap_tables(tables, pack, heap)
+
+
+def write_tables(mod, folder, files):
+    """Make mod/<folder> hold exactly `files` (HEAP_FOLDER: heap_tables, PACK_FOLDER: pack_tables, pack_heap_tables), written
+    whole in <folder>.partial and then renamed into place; {} removes it (the mods no longer need that table, or there is no
+    texture pack)."""
+    import shutil
+    target, partial = mod/folder, mod/(folder + '.partial')
+    shutil.rmtree(partial, ignore_errors=True)
+    for name, data in files.items():
+        (partial/name).parent.mkdir(parents=True, exist_ok=True)
+        (partial/name).write_bytes(data)
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.exists():
+        shutil.rmtree(target)
+    if files:
+        partial.rename(target)
+
+
+def manifest(mod, romfs, excludes=(), app_replaced=None, merged=None, heap=None):
     """The manifest lines for every file in the mod folder; files equal to their original are left out, anything matching
     an --exclude pattern is left out, and so is a path the app replaces itself (app_replaced: path -> the app's file).
     `merged` maps a path merged with the build's own patch to the SHA-256 of the build's file, which its line names as the
     original, so the game lets it replace the build's overlay. Returns a Manifest record: misspelt pairs a mod path with
-    the RomFS path that differs only in case; taken maps a left-out path to the app's own replacement of it."""
-    index = read_index(romfs/'runtime-index.bin')
+    the RomFS path that differs only in case; taken maps a left-out path to the app's own replacement of it. `heap`
+    (app_heap_table) is the heap table: left out too, but a mod's own table is no taken path, it is the record's heap
+    (its sizes go to HEAP_FOLDER, heap_tables)."""
+    img = image_file(romfs)
+    index = read_index(romfs/'runtime-index.bin', image_size=img.stat().st_size)
     folded = {name.lower(): name for name in index}
     app_replaced = app_replaced or {}
     merged = merged or {}
-    lines, same, added, misspelt, excluded, taken = [], [], [], [], [], {}
-    with image_file(romfs).open('rb') as image:
+    lines, same, added, misspelt, excluded, taken, changed_heap = [], [], [], [], [], {}, None
+    with img.open('rb') as image:
         for file in sorted(p for p in mod.rglob('*') if p.is_file()):
             name = file.relative_to(mod).as_posix()
             if name == 'manifest.tsv' or name.endswith(KEPT) or any(part.startswith('.') for part in file.relative_to(mod).parts):
@@ -201,6 +547,14 @@ def manifest(mod, romfs, excludes=(), app_replaced=None, merged=None):
                 with file.open('rb') as handle:
                     lines.append(f'{name}\t{file.stat().st_size}\t'
                                  f'{sha256_range(handle, 0, file.stat().st_size)}\t{merged[name]}')
+                continue
+            if name == heap and name in index:       # the heap table: the mod's own sizes go to HEAP_FOLDER
+                offset, size = index[name]
+                with file.open('rb') as handle:
+                    if sha256_range(handle, 0, file.stat().st_size) == sha256_range(image, offset, size):
+                        same.append(name)
+                    else:
+                        changed_heap = name
                 continue
             if name in app_replaced:                 # the app's own overlay replaces it: both cannot be loaded
                 taken[name] = file
@@ -221,7 +575,7 @@ def manifest(mod, romfs, excludes=(), app_replaced=None, merged=None):
                 same.append(name)
                 continue
             lines.append(f'{name}\t{file.stat().st_size}\t{replacement}\t{original}')
-    return Manifest(lines, same, added, misspelt, excluded, taken)
+    return Manifest(lines, same, added, misspelt, excluded, taken, changed_heap)
 
 
 def manifest_text(found):
@@ -275,6 +629,23 @@ def changes_original(name, mod, romfs, index):
         return sha256_range(handle, 0, file.stat().st_size) != sha256_range(image, offset, size)
 
 
+def _prev_manifest_sha(mod, name):
+    """The merged output SHA-256 recorded for `name` in an existing mod/manifest.tsv, or None."""
+    path = mod/'manifest.tsv'
+    if not path.is_file():
+        return None
+    try:
+        for line in path.read_text().splitlines():
+            if not line or line.startswith('#'):
+                continue
+            parts = line.split('\t')
+            if len(parts) >= 3 and parts[0] == name:
+                return parts[2]
+    except OSError:
+        return None
+    return None
+
+
 def merge_build_patch(mod, name, romfs, index, folder, build_sha):
     """Apply the build's edit (make_romfs_patches.py) to the mod's copy of the UI archive `name` and write the result in its
     place; the mod's own file is kept as <name>.mod-original. False when the mod's file is the original (nothing to merge);
@@ -291,49 +662,113 @@ def merge_build_patch(mod, name, romfs, index, folder, build_sha):
         import compression.zstd as zstd   # Python 3.14
     except ImportError:
         raise ValueError(f'{name}: merging it with the build\'s patch needs Python 3.14 (compression.zstd)') from None
-    from make_romfs_patches import MEMBERS, common_archive, patch_capture, sarc_members
-    if name not in {common_archive(v) for v in VERSIONS}:
+    from make_romfs_patches import COMMON, common_archive, sarc_members
+    if name not in {common_archive(v) for v in COMMON}:
         raise ValueError(f'{name}: the build patches this file too, and only the UI archive Common.Product.<n> can be merged; '
                          'leave it out of the mod')
     build_raw = (folder/name).read_bytes()
     if hashlib.sha256(build_raw).hexdigest() != build_sha:
         raise ValueError(f'{folder/name} does not match the build\'s manifest')
-    with image_file(romfs).open('rb') as image:
-        def read(path):
-            offset, size = index[path]; image.seek(offset); data = image.read(size); assert len(data) == size; return data
-        pack = zstd.decompress(read('Pack/ZsDic.pack.zs'))
-        original_raw = read(name)
-    dictionaries = {}
-    for lo, hi in sarc_members(pack).values():
-        d = zstd.ZstdDict(pack[lo:hi]); dictionaries[d.dict_id] = d
+    dictionaries = zstd_dictionaries(romfs, index)
     def unpack(raw):
-        info = zstd.get_frame_info(raw)
-        if info.dictionary_id and info.dictionary_id not in dictionaries:
-            raise ValueError(f'{name}: compressed with a zstd dictionary the game does not have')
-        return bytearray(zstd.decompress(raw, zstd_dict=dictionaries[info.dictionary_id]) if info.dictionary_id else zstd.decompress(raw))
-    original, build = unpack(original_raw), unpack(build_raw)
+        try:
+            return bytearray(unpacked(raw, dictionaries))
+        except ValueError as error:
+            raise ValueError(f'{name}: {error}') from None
+    original, build = unpack(original_file(romfs, index, name)), unpack(build_raw)
     om, bm = sarc_members(original), sarc_members(build)
-    if any(original[slice(*om[k])] != build[slice(*bm[k])] for k in om if k not in MEMBERS) or om.keys() != bm.keys():
-        raise ValueError(f'{name}: the build\'s patch changes more than {", ".join(MEMBERS)}; this tool merges only those')
-    if target.is_file():   # the mod's own file, unless it is an earlier merge (it holds the build's edit) and the copy is kept
-        candidate = unpack(target.read_bytes()); cm = sarc_members(candidate)
-        if not kept.is_file() or not all(k in cm and candidate[slice(*cm[k])] == build[slice(*bm[k])] for k in MEMBERS):
-            target.replace(kept)
-    if not kept.is_file():
+    if om.keys() != bm.keys():
+        raise ValueError(f'{name}: the build\'s archive has a different member set than the RomFS original; can\'t be merged')
+    build_changed = [k for k in sorted(om) if original[slice(*om[k])] != build[slice(*bm[k])]]
+    if not build_changed:
+        raise ValueError(f'{name}: the build\'s patch changes no members')
+    for k in build_changed:
+        if bm[k][1] - bm[k][0] != om[k][1] - om[k][0]:
+            raise ValueError(f'{name}: the build\'s patch changes the size of {k}; only in-place edits can be merged')
+    # Identify the untouched mod archive without mutating target or .mod-original until the new merge validates:
+    # if .mod-original exists and target matches the previous manifest output (or already carries this build's edits),
+    # always re-merge from .mod-original so switching --aspect layouts never overwrites .mod-original.
+    save_kept = False
+    if target.is_file():
+        target_raw = target.read_bytes()
+        is_prev_merge = False
+        if kept.is_file():
+            prev_sha = _prev_manifest_sha(mod, name)
+            if prev_sha is not None:
+                is_prev_merge = hashlib.sha256(target_raw).hexdigest() == prev_sha
+            else:
+                candidate = unpack(target_raw); cm = sarc_members(candidate)
+                is_prev_merge = all(k in cm and candidate[slice(*cm[k])] == build[slice(*bm[k])] for k in build_changed)
+        if is_prev_merge:
+            source_raw = kept.read_bytes()
+        else:
+            source_raw = target_raw
+            save_kept = True
+    elif kept.is_file():
+        source_raw = kept.read_bytes()
+    else:
         raise ValueError(f'{name}: {kept.name} is missing, so the mod\'s own archive is unknown; copy the mod\'s file in again')
-    blarc = unpack(kept.read_bytes()); members = sarc_members(blarc)
-    for k in MEMBERS:
+    blarc = unpack(source_raw); members = sarc_members(blarc)
+    # 3-way member merge relative to stock `original`: carry every member the build patched (capture animations and any
+    # --aspect layout edits) onto the mod's archive when the mod kept stock bytes (or already carries the exact build
+    # bytes, e.g. TotK Recomp's UI mods), while rejecting any member that both the build and the mod modified differently.
+    for k in build_changed:
+        if k in members and blarc[slice(*members[k])] == build[slice(*bm[k])]:
+            continue
         if k not in members or blarc[slice(*members[k])] != original[slice(*om[k])]:
             raise ValueError(f'{name}: the mod changes {k}, which the build patches too, so the two can\'t be merged')
-    patch_capture(blarc, members, 0.0)
-    for k in MEMBERS:
+        lo, hi = members[k]
+        blarc[lo:hi] = build[slice(*bm[k])]
+    for k in build_changed:
         if blarc[slice(*members[k])] != build[slice(*bm[k])]:
-            raise ValueError(f'{name}: after the edit, {k} differs from the build\'s (another capture frame?); not merged')
+            raise ValueError(f'{name}: after the edit, {k} differs from the build\'s; not merged')
     dictionary = zstd.get_frame_info(build_raw).dictionary_id
     data = zstd.compress(bytes(blarc), level=19, zstd_dict=dictionaries[dictionary]) if dictionary else zstd.compress(bytes(blarc), level=19)
     if unpack(data) != blarc:
         raise ValueError(f'{name}: the merged archive does not decompress to itself')
-    target.write_bytes(data)
+    import tempfile
+    tmp_fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f'.{target.name}.tmp.')
+    os.close(tmp_fd)
+    tmp = Path(tmp_name)
+    kept_tmp = None
+    kept_bak = None
+    kept_replaced = False
+    keep_bak_on_error = False
+    try:
+        tmp.write_bytes(data)
+        if save_kept:
+            kt_fd, kt_name = tempfile.mkstemp(dir=target.parent, prefix=f'.{kept.name}.tmp.')
+            os.close(kt_fd)
+            kept_tmp = Path(kt_name)
+            kept_tmp.write_bytes(source_raw)
+            if kept.is_file():
+                kb_fd, kb_name = tempfile.mkstemp(dir=target.parent, prefix=f'.{target.name}.orig-bak.')
+                os.close(kb_fd)
+                kept_bak = Path(kb_name)
+                kept_bak.write_bytes(kept.read_bytes())
+            kept_tmp.replace(kept)
+            kept_replaced = True
+        tmp.replace(target)
+    except BaseException as err:
+        if kept_replaced:
+            if kept_bak is not None and kept_bak.is_file():
+                try:
+                    kept_bak.replace(kept)
+                except OSError as restore_err:
+                    keep_bak_on_error = True
+                    raise OSError(
+                        f'{name}: target replace failed ({err}) and restoring {kept.name} failed ({restore_err}); '
+                        f'backup kept at {kept_bak}'
+                    ) from err
+            else:
+                kept.unlink(missing_ok=True)
+        raise
+    finally:
+        tmp.unlink(missing_ok=True)
+        if kept_tmp is not None:
+            kept_tmp.unlink(missing_ok=True)
+        if kept_bak is not None and not keep_bak_on_error:
+            kept_bak.unlink(missing_ok=True)
     return True
 
 
@@ -357,7 +792,7 @@ def main():
     romfs = args.romfs
     if args.app:
         if not version:
-            parser.error('name the game version with --version (or name the mod folder v0, v121, v143, botw160 or botw190)')
+            parser.error('name the game version with --version (or name the mod folder v0, v121, v143, botw160, botw190, tk2 or bw2)')
         romfs = args.app/f'Contents/Resources/totk/extracted/{version}/romfs'
     global IMAGE_DIR
     IMAGE_DIR = args.romfs_data
@@ -371,7 +806,7 @@ def main():
     replaced = app_overlays(args.app, version) if args.app else {}
     # A file the build's own overlay replaces is merged with the build's edit rather than left out (issue #73). --check
     # writes nothing, so there it only says what it would merge, and counts the file as one the mod changes.
-    index = read_index(romfs/'runtime-index.bin')
+    index = read_index(romfs/'runtime-index.bin', image_size=image_file(romfs).stat().st_size)
     if args.check:
         merged = {}
         for name, build_sha in build_patches(romfs)[1].items():
@@ -386,39 +821,67 @@ def main():
             sys.exit(f'nothing written: {error}')
         for name in merged:
             print(f'merged with the build\'s patch: {name} (the mod\'s own file: {name}{KEPT})')
-    found = manifest(args.mod, romfs, args.exclude, replaced, merged)
+    try:
+        heap = app_heap_table(args.app, version)
+    except ValueError as error:
+        sys.exit(f'nothing written: {error}')
+    found = manifest(args.mod, romfs, args.exclude, replaced, merged, heap)
     for name in found.same:
         print(f'left out (same as the original): {name}')
     for name in found.excluded:
         print(f'left out (--exclude): {name}')
     for name, file in sorted(found.taken.items()):
         where = replaced[name].relative_to(args.app).as_posix()
-        if name == HEAPDEF:
-            carried = heapdef_carried(file, replaced[name])
-            if carried:
-                print(f'left out (the app replaces it, and the 2K overlay already carries these heap sizes): {name}')
-            elif carried is False:
-                print(f'left out (the app replaces it, but with other heap sizes: rebuild the app with --mod pointing '
-                      f'at this mod to keep them): {name}')
-            else:
-                print(f'left out (the app replaces it; build with --mod pointing at this mod to keep its heap sizes): {name}')
-        else:
-            print(f'left out (the app replaces it too, so this file would not be used: {where}): {name}')
+        print(f'left out (the app replaces it too, so this file would not be used: {where}): {name}')
     if found.misspelt:
         for name, real in found.misspelt:
             print(f'not a file of this RomFS: {name} (it has {real}; paths are case-sensitive)', file=sys.stderr)
         sys.exit('nothing written: rename the files above')
+    try:
+        fonts, unread = font_growth(args.mod, romfs, found, heap, version)
+        tables = heap_tables(args.mod, args.app, version, romfs, found, heap, fonts)
+    except ImportError:
+        sys.exit(f'nothing written: heap sizes for this mod ({heap}) need Python 3.14 (compression.zstd)')
+    except ValueError as error:
+        sys.exit(f'nothing written: {error}')
+    for line in unread:
+        print(line)
+    goes = f'{"would go" if args.check else "goes"} to {HEAP_FOLDER}/'
+    if fonts:
+        print(f'the mod\'s fonts need more memory than the game\'s: a heap table with a "UI" heap {fonts // 1024} MB bigger '
+              f'than the game\'s {goes}')
+    if found.heap:
+        sizes = len(app_output_overlays(args.app, version))
+        print(f'the mod\'s heap table {found.heap} {goes}: the game loads it in place of the app\'s, as it is when no output '
+              f'overlay applies, and grown as the app grows it for each of the app\'s {sizes} output size{"" if sizes == 1 else "s"}')
+    pack = installed_pack(version) if args.app else None
+    sources = pack_sources(found, pack)
+    try:
+        both = pack_tables(args.mod, romfs, sources, pack)
+        both_heaps = pack_heap_tables(tables, pack, heap)
+    except (OSError, ValueError) as error:
+        sys.exit(f'nothing written: {error}')
+    for name in ([sources[0]] if both else []) + ([heap] if both_heaps else []):
+        print(f'{name}: this one and the texture pack\'s ({pack}) {"would be" if args.check else "are"} merged into '
+              f'{PACK_FOLDER}/, each record at its larger size: the game reads that one while the texture pack is on')
+    if pack and not pack_is_there(pack):
+        print(f'the texture pack {pack} is not there now (is its disk connected?), so nothing is merged with it: '
+              f'write the manifest again before playing with the pack')
     if found.added:
         print(f'{len(found.added)} files the RomFS lacks are added, for example {found.added[0]}')
-    if not found.lines:
+    if not found.lines and not tables:
         if args.check:
             print('the folder replaces or adds no file: that is not an error here, only --check')
             return
         sys.exit('nothing written: the folder replaces or adds no file')
     if args.check:
         print(f'--check: nothing written; the manifest would hold {len(found.lines)} files '
-              f'({len(found.lines) - len(found.added)} replaced, {len(found.added)} added)')
+              f'({len(found.lines) - len(found.added)} replaced, {len(found.added)} added)'
+              + (f', and {HEAP_FOLDER}/ the mod\'s heap table' if found.heap else
+                 f', and {HEAP_FOLDER}/ a heap table with room for its fonts' if tables else ''))
         return
+    write_tables(args.mod, HEAP_FOLDER, tables)
+    write_tables(args.mod, PACK_FOLDER, both | both_heaps)
     (args.mod/'manifest.tsv').write_text(manifest_text(found))
     print(f'{args.mod/"manifest.tsv"}: {len(found.lines)} files ({len(found.lines) - len(found.added)} replaced, {len(found.added)} added)')
 

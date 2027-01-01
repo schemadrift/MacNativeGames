@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]          # games/totk
 RUNTIME = ROOT / 'runtime'
 REWRITER = ROOT / 'third_party/d2r/patch_nso.py'
 
-VERSIONS = ('v0', 'v121', 'v143', 'botw190', 'botw160')
+VERSIONS = ('v0', 'v121', 'v143', 'botw190', 'botw160', 'tk2', 'bw2')
 # The #if guard that selects a version's block in game_version.h / game_patches.c; 1.0.0 is the #else block.
 GUARDS = {'v121': 'TOTK_GAME_V121', 'v143': 'TOTK_GAME_V143', 'botw190': 'GAME_BOTW190',
           'botw160': 'GAME_BOTW160'}
@@ -74,6 +74,13 @@ BOTW_PHONE = re.compile(r'\bPHONE_RENDER[ \t]*=[ \t]*(0x[0-9a-fA-F]+)')   # enum
 BOTW_SIZE_INIT = re.compile(r'\bsize_init\[\][ \t]*=[ \t]*\{([^}]*)\}')   # 1.6.0's output size: movz at each, movk 12 bytes on
 BOTW_MOVK = re.compile(r'\bRENDER_MOVK[ \t]*=[ \t]*(0x[0-9a-fA-F]+)')
 BOTW_WORDS = re.compile(r'\b(\w+)[ \t]*=[ \t]*(0x[0-9a-fA-F]+)[ \t]*,[ \t]*\1_WORDS[ \t]*=[ \t]*(\d+)')   # enum { PAD_LOOP = 0x.., PAD_LOOP_WORDS = 38 }
+# The tables of a patch that two programs share (effects_patch.h EffectsSites, totk_vr_headlook.h TotkVrSites): designated
+# fields, which the literal scan does not read.
+EFFECTS_TABLE = re.compile(r'static const EffectsSites \w+ = \{(.*?)\n\};', re.S)
+EFFECTS_LOD = re.compile(r'\.lod = \{([^}]*)\}')
+VR_TABLE = re.compile(r'static const TotkVrSites \w+ = \{(.*?)\n\};', re.S)
+VR_WORD = re.compile(r'\.(?:site|call|callee|arg|calc) = (0x[0-9a-fA-F]+)|\{(0x[0-9a-fA-F]+), 0x[0-9a-fA-F]+\}')   # the second form: a row of .owners
+VR_VTABLE = re.compile(r'\.vtable = (0x[0-9a-fA-F]+)')
 PCHTXT_TABLE = re.compile(r'g_pchtxt_reserved\[\][ \t]*=[ \t]*\{.*?\n\};', re.S)   # TOTK_PCHTXT's copy of this list, not sites
 JQ_TABLE = re.compile(r'g_jq_site\[JQ_SITES\][ \t]*=[ \t]*\{.*?\n\};', re.S)
 CONDITION = re.compile(r'\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)')
@@ -184,6 +191,23 @@ def _sites_in_literals(text, source):
     return [Site(f'{source}:{line}', offset, 4) for offset, line in found]
 
 
+def _shared_table_sites(text, source):
+    """The sites this program gives a patch that two programs share, as the patch checks or writes them. effects_patch.h: every
+    address in the table (its other numbers are instruction words, above MAX_IMAGE) and the word after each LOD site.
+    totk_vr_headlook.h: the words of the camera, the view setter and the projection, and two pointers of the projection's
+    vtable (its first entry and the method at +0x58)."""
+    found = []
+    for match in EFFECTS_TABLE.finditer(text):
+        body = re.sub(r'/\*.*?\*/', ' ', match.group(1), flags=re.S)
+        after_lod = [int(n, 16) + 4 for n in re.findall(r'0x[0-9a-fA-F]+', EFFECTS_LOD.search(body).group(1))]
+        found += [(n, 4, match.start()) for n in [int(n, 16) for n in re.findall(r'0x[0-9a-fA-F]+', body)] + after_lod if n < MAX_IMAGE]
+    for match in VR_TABLE.finditer(text):
+        found += [(int(field or owner, 16), 4, match.start()) for field, owner in VR_WORD.findall(match.group(1))]
+        vtable = int(VR_VTABLE.search(match.group(1)).group(1), 16)
+        found += [(vtable + entry, 8, match.start()) for entry in (0, 0x58)]
+    return [Site(f'{source}:{_line_of(text, start)}', offset, size) for offset, size, start in found]
+
+
 def _line_of(text, index):
     return text.count('\n', 0, index) + 1
 
@@ -217,11 +241,11 @@ def patcher_sites(version):
     text = (RUNTIME / source).read_text()
     if version in BOTW_DEFINED:
         text += '\n' + '\n'.join((RUNTIME / name).read_text() for name in
-                                   ('botw_shadow_res.h', 'botw_fov.h', 'botw_stereo.h', 'botw_vr_camera.h', 'botw_vr_projection.h', 'botw_vr_ui_profile.h'))
+                                   ('botw_shadow_res.h', 'botw_fov.h', 'botw_stereo.h', 'botw_vr_camera.h', 'botw_vr_projection.h', 'botw_vr_ui_profile.h', 'botw_picked.h'))
         return botw_sites(text, source, BOTW_DEFINED[version])
     foreign = [(start, end) for block, start, end in branch_spans(text) if block not in (version, None)]
     scoped = _blank(text, foreign)
-    found = _sites_in_literals(_blank(scoped, [m.span() for m in CLOTH.finditer(text)]), source)
+    found = _sites_in_literals(_blank(scoped, [m.span() for m in CLOTH.finditer(text)]), source) + _shared_table_sites(scoped, source)
     for block, body in blocks(text):
         if block != version:
             continue
@@ -307,25 +331,26 @@ def _section(body, build_id):
 
 
 SIGNED_ENTRY = re.compile(r'(0x[0-9a-fA-F]+)[ \t]*:[ \t]*\([ \t]*(0x[0-9a-fA-F]+)[ \t]*,[ \t]*(0x[0-9a-fA-F]+)'
-                           r'[ \t]*,[ \t]*\(([-0-9,\s]*)\)')      # an offset may be negative
+                           r'[ \t]*,[ \t]*\(([-0-9,\s]*)\)\s*,\s*\'([0-9a-fA-F]+)\'')      # an offset may be negative
 
 
 def signed_table_sites(build_id):
-    """The signed 32-bit jump tables patch_nso.py knows for a build ID (SIGNED_TABLES): the dispatch instruction whose
+    """The signed 32-bit jump tables patch_nso.py knows for a build ID (SIGNED_TABLES): the dispatch instructions whose
     bytes it checks, and the table of offsets it reads. A mod patch on either moves a jump the rewriter relies on, so both
     are reserved - the same reason CUTS and PARAMS are.
 
-    The dispatch is reserved with the 16 bytes before it: patch_nso.py asserts IMG[dispatch-0x10:dispatch+4] against the
-    table's own copy of those bytes, so an edit anywhere in that window fires its assert mid-rewrite."""
+    The dispatch is reserved with the bytes before it that patch_nso.py checks (signed_table): IMG[dispatch+4-n:dispatch+4]
+    against the table's own copy of those n bytes (20 in 1.4.3, from the adr in the Switch 2 Edition: up to 32), so an
+    edit anywhere in that window fires its assert mid-rewrite."""
     if not build_id:
         return []
     body = _section(_table_body(REWRITER.read_text(), 'SIGNED_TABLES'), build_id)
     if body is None:
         return []
     found = []
-    for match in SIGNED_ENTRY.finditer(body):      # 0xdispatch: (0xadrbase, 0xtable, (offsets...), 'dispatch word')
-        dispatch, _, table, offsets = match.groups()
-        found.append(Site('patch_nso.py SIGNED_TABLES', int(dispatch, 16) - 16, 0x14))
+    for match in SIGNED_ENTRY.finditer(body):      # 0xdispatch: (0xadrbase, 0xtable, (offsets...), 'dispatch bytes')
+        dispatch, _, table, offsets, code = match.groups()
+        found.append(Site('patch_nso.py SIGNED_TABLES', int(dispatch, 16) + 4 - len(code) // 2, len(code) // 2))
         count = len([offset for offset in offsets.split(',') if offset.strip()])
         if count:
             found.append(Site('patch_nso.py SIGNED_TABLES', int(table, 16), 4*count))
@@ -356,6 +381,26 @@ def rewriter_sites(build_id):
     return found
 
 
+def _runtime_sites_table(filename):
+    path = ROOT / 'scripts' / filename
+    return [Site(f'{path.name}:{number}', int(line, 16), 4)
+            for number, line in enumerate(path.read_text().splitlines(), 1) if line.startswith('0x')]
+
+
+def tk2_runtime_sites():
+    """The Nintendo Switch 2 Edition's (GAME_TOTK2, tk2_patches.h and what it includes): every word of main's text its
+    patches check or write, as tests/test_tk2_patches.py's harness finds them with every patch on (it keeps the table
+    equal to the runtime). It has no GAME_ADDR table or Patch rows to read."""
+    return _runtime_sites_table('tk2_runtime_sites.txt')
+
+
+def bw2_runtime_sites():
+    """Breath of the Wild, Nintendo Switch 2 Edition's (GAME_BOTW2, bw2_patches.h and bw2_canvas.h): every word of
+    main's text its patches check or write, as tests/test_bw2_mod_sites.py keeps equal to the runtime. It has no
+    GAME_ADDR table or Patch rows to read."""
+    return _runtime_sites_table('bw2_runtime_sites.txt')
+
+
 def sites(version, build_id=None):
     """Every reserved site for this version, sorted by address and without duplicates.
 
@@ -369,13 +414,34 @@ def sites(version, build_id=None):
         raise ValueError(f'unknown version {version}')
     if build_id:
         build_id = build_id.lower()[:32]
-    every = game_addr_sites(version) + patcher_sites(version) + rewriter_sites(build_id) + signed_table_sites(build_id)
+    if version == 'tk2':
+        own = tk2_runtime_sites()
+    elif version == 'bw2':
+        own = bw2_runtime_sites()
+    else:
+        own = game_addr_sites(version) + patcher_sites(version)
+    every = own + rewriter_sites(build_id) + signed_table_sites(build_id)
     unique = {}
     for site in every:
         if not 0 < site.offset < MAX_IMAGE or not 0 < site.size < 0x1000:
             continue
         unique.setdefault((site.offset, site.size), site)
     return [unique[key] for key in sorted(unique)]
+
+
+def optional_plugin_sites(build_id):
+    """Only V143 tables with an explicit whole-feature runtime fallback."""
+    text=(RUNTIME/'game_patches_v143.c').read_text()
+    blocked={s.offset for s in rewriter_sites(build_id[:32])+signed_table_sites(build_id[:32])
+             +game_addr_sites('v143')}
+    result={}
+    for match in re.finditer(r'const Patch (\w+)\[\]\s*=\s*\{([^;]*?)\};\s*YIELD_TO_PLUGIN\(\1,"(\w+)"\);',
+                             text,re.S):
+        body=match[2]
+        for site in re.findall(r'\{\s*(0x[0-9a-fA-F]+)\s*,',body):
+            if int(site,16) not in blocked:
+                result[int(site,16)]=match[3]
+    return result
 
 
 def overlaps(edits, reserved):

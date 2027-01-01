@@ -19,10 +19,13 @@
 #include "mod_edits_guard.h"
 
 #if defined(GAME_OOT) && !TARGET_OS_IPHONE
+#include "oot_stub_area.h"   /* where this runtime's own code goes (not the text padding: code mods use it) */
 #include "oot_timestep.h"
+#include "oot_gohma.h"      /* Gohma's fight held at 60 fps (#2434) */
 #else
 /* Other NS2 titles retain their native time-step policy. */
 void runtime_frame_step_pin(double ms) { (void)ms; }
+int oot_gohma_hold_fps(void) { return 0; }   /* oot_gohma.h is Mac only (ns2_codec.c asks it each frame) */
 #endif
 void runtime_frame_step_update(uint64_t now_ns) { (void)now_ns; }
 
@@ -135,7 +138,7 @@ int runtime_aspect_set_ratio(float r) {
     if(!ns2_aspect_size(r,h,mw,mh,&w,&h))return 0;
     return runtime_output_size_set(w,h);
 #elif defined(GAME_OOT) && !TARGET_OS_IPHONE
-    if(!oot_aspect_cell||!isfinite(r)||r<1||r>4)return 0;
+    if(!oot_aspect_cell||!isfinite(r)||r<0.5f||r>8)return 0;   /* 0.5..8 as Tears of the Kingdom (user 2026-12-08 "放宽", was 1..4) */
     float v=fabsf(r-16.0f/9)<0.002f?0:r;uint32_t b;memcpy(&b,&v,4);atomic_store(oot_aspect_cell,b);
     fprintf(stderr,"[oot] aspect ratio %g\n",v?v:16.0/9);return 1;
 #else
@@ -311,7 +314,7 @@ static void patch_pokopia_display(Module *m) {
     memcpy(m->base+stub,code,sizeof code);memcpy(m->base+site,&jump,4);
 #endif
     uint32_t resize[POKOPIA_RESIZE_WORDS];const uint64_t resize_site=0x22d648,resize_stub=stub+64;
-    pokopia_resize_code(resize,(uintptr_t)m->base+resize_stub,(uintptr_t)m->base+page,(uintptr_t)m->base+resize_site+4);
+    pokopia_resize_code(resize,(uintptr_t)m->base+resize_stub,(uintptr_t)m->base+page,(uintptr_t)m->base+resize_site+4,0);
     jump=bananza_display_branch(resize_site,resize_stub);memcpy(&word,m->base+resize_site,4);
 #if TARGET_OS_IPHONE
     if(word!=jump||memcmp(m->base+resize_stub,resize,sizeof resize))runtime_fail("Pokopia native resize veneer not exported");
@@ -446,6 +449,11 @@ static void oot_canvas_relayout(void) {
     if (atomic_exchange(&oot_flip_busy, 1)) { atomic_store(&oot_flip_again, 1); return; }
     pthread_t t; if (pthread_create(&t, NULL, oot_canvas_flip, NULL)) atomic_store(&oot_flip_busy, 0); else pthread_detach(t);
 }
+/* The render scale that gives render_h lines in a canvas of canvas_h. The game rounds up a little (measured 2026-12-27 in
+   3024x1700: 720 lines come out as 724, 1080 as 1082, 1440 as 1447). */
+static float oot_upscale_scale(unsigned render_h, unsigned canvas_h) {
+    return render_h >= canvas_h ? 1 : (float)render_h / (float)canvas_h;
+}
 void runtime_oot_canvas_set(int index, int live) {
     static const struct { unsigned w, h; float scale; } list[] = {{1280,720,0.6667f},{1280,720,1},{1920,1080,0.6667f},{1920,1080,1},{2560,1440,0.75f},{2560,1440,1},{3840,2160,0.6667f},{3840,2160,1},{1280,720,0.6667f},{0,0,0}};
     if (index < 0 || index >= (int)(sizeof list / sizeof *list)) return;
@@ -472,11 +480,44 @@ void runtime_oot_vr_canvas(unsigned w, unsigned h) {
     fprintf(stderr, "[oot] VR canvas %ux%u, 3D scale 1\n", w, h);
     oot_canvas_relayout();
 }
+/* 自适应窗口分辨率 (the settings panel, user 2026-12-08: "自适应在哪？", as in Tears of the Kingdom): the canvas at w x h (16:9,
+   picked by the panel to cover the window), the 3D at that size, no MetalFX after it; not saved as the resolution row's
+   pick. Each new size lays the display out again (oot_canvas_relayout, the operation-mode flip). Not while VR holds the
+   canvas; at most the window textures' 3840x2160 (patch_oot_window_textures). */
+int runtime_oot_window_canvas_max(unsigned *w, unsigned *h) { if (atomic_load(&oot_vr_canvas)) return 0; *w = 3840; *h = 2160; return 1; }
+int runtime_oot_window_canvas(unsigned w, unsigned h) {
+    extern void dm_gfx_set_flag(const char *name, int value);
+    if (atomic_load(&oot_vr_canvas) || w < 640 || h < 360 || w > 3840 || h > 2160 || ((w | h) & 1)) return 0;
+    const uint64_t size = (uint64_t)h << 32 | w;
+    runtime_oot_scale_set(1);
+    dm_gfx_set_flag("mfx_upscale", 0); dm_gfx_set_flag("mfx_output", 0);   /* no second upscale after the canvas */
+    if (oot_output_cell) { if (atomic_load(oot_output_cell) == size) return 1; atomic_store(oot_output_cell, size); } else oot_output_pending = size;
+    fprintf(stderr, "[oot] the window's canvas %ux%u, 3D scale 1\n", w, h);
+    oot_canvas_relayout();
+    return 1;
+}
+/* The settings panel's Resolution and Upscale to (2026-12-27): the 3D at render_h lines in a canvas of w x h, any even size
+   (oot_upscale.h oot_up_canvas), where the numbered list above has fixed pairs. The one upscale between them is MetalFX's
+   (oot_net_bypass.inc), and the UI is drawn on the canvas after it: with the canvas at the picture's own size on the screen
+   nothing is stretched any more. Only a new canvas lays the display out again; a new scale alone is taken at once. */
+int runtime_oot_upscale_set(unsigned render_h, unsigned w, unsigned h, int live) {
+    extern void dm_gfx_set_flag(const char *name, int value);
+    if (atomic_load(&oot_vr_canvas)) { fprintf(stderr, "[oot] resolution %u lines in %ux%u kept for flat play: VR's size holds the canvas\n", render_h, w, h); return 0; }
+    if (w < 640 || h < 360 || w > 3840 || h > 2160 || ((w | h) & 1) || render_h < 360 || render_h > h) return 0;
+    const uint64_t size = (uint64_t)h << 32 | w;
+    const float scale = oot_upscale_scale(render_h, h);
+    runtime_oot_scale_set(scale);
+    dm_gfx_set_flag("mfx_upscale", 0); dm_gfx_set_flag("mfx_output", 0);   /* no second upscale after the canvas */
+    fprintf(stderr, "[oot] resolution: 3D at %u lines (scale %g), canvas %ux%u\n", render_h, (double)scale, w, h);
+    if (!oot_output_cell) { oot_output_pending = size; return 1; }
+    if (atomic_exchange(oot_output_cell, size) != size && live) oot_canvas_relayout();
+    return 1;
+}
 enum { OOT_OUTPUT_CELL = 64 };
 static void patch_oot_output_size(Module *m, uint64_t page) {
     const uint64_t site = 0x6505fc; uint32_t have; memcpy(&have, m->base + site, 4);
     if (have != 0x290227e8) runtime_fail("OOT output size site differs from verified update 131072");
-    uint64_t stub = ((m->text_end + 15) & ~15ULL) + 248 + 8 + 16 + 24 + 48, rx_end = (m->text_end + 0x3fff) & ~0x3fffULL;
+    uint64_t stub = oot_pad_begin(m) + 248 + 8 + 16 + 24 + 48, rx_end = oot_pad_end(m);
     int64_t pages = ((int64_t)page - (int64_t)(stub & ~4095ULL)) / 4096;
     uint32_t cell = (OOT_OUTPUT_CELL + (uint32_t)(page & 4095)) / 8;
     uint32_t code[7] = {
@@ -498,7 +539,7 @@ static void patch_oot_output_size(Module *m, uint64_t page) {
 static void patch_oot_scale_live(Module *m, uint64_t page) {
     const uint64_t site = 0x31d3ee4; uint32_t have; memcpy(&have, m->base + site, 4);
     if (have != 0xd3609c08) runtime_fail("OOT resolution apply site differs from verified update 131072");   /* ubfx x8, x0, #32, #8 */
-    uint64_t stub = ((m->text_end + 15) & ~15ULL) + 248 + 8 + 16 + 24, rx_end = (m->text_end + 0x3fff) & ~0x3fffULL;
+    uint64_t stub = oot_pad_begin(m) + 248 + 8 + 16 + 24, rx_end = oot_pad_end(m);
     int64_t pages = ((int64_t)page - (int64_t)(stub & ~4095ULL)) / 4096;
     uint32_t off = (uint32_t)(page & 4095), scale = (OOT_SCALE_CELL + off) / 4, apply = (OOT_SCALE_APPLY_CELL + off) / 4;
     uint32_t code[12] = {
@@ -532,7 +573,7 @@ static void patch_oot_fixed_res(Module *m) {
     uint32_t have, have_mov; memcpy(&have, m->base + site, 4); memcpy(&have_mov, m->base + scale_site, 4);
     if (have != 0x360041e8 || have_mov != 0x52a7f009) runtime_fail("OOT resolution sites differ from verified update 131072");
     /* After the 248 bytes of time-step veneers (oot_timestep.h), which stay reserved even with OOT_REALTIME=0. */
-    uint64_t stub = ((m->text_end + 15) & ~15ULL) + 248 + 8, rx_end = (m->text_end + 0x3fff) & ~0x3fffULL;
+    uint64_t stub = oot_pad_begin(m) + 248 + 8, rx_end = oot_pad_end(m);
     /* The scale is read from the data page (+48, after the time-step fields) so the settings panel can change it live. */
     uint64_t page = (m->file_size + 0x3fff) & ~0x3fffULL;
     int64_t pages = ((int64_t)page - (int64_t)(stub & ~4095ULL)) / 4096;
@@ -559,7 +600,7 @@ static void export_oot_fixed_res_ios(Module *m) {
     const uint64_t site = 0x805bd0, disabled = 0x80640c, scale_site = 0x806420;
     uint32_t have, have_mov; memcpy(&have, m->base + site, 4); memcpy(&have_mov, m->base + scale_site, 4);
     if (have != 0x360041e8 || have_mov != 0x52a7f009) runtime_fail("OOT resolution sites differ from verified update 131072");
-    uint64_t stub = ((m->text_end + 15) & ~15ULL) + 248 + 8, rx_end = (m->text_end + 0x3fff) & ~0x3fffULL;
+    uint64_t stub = oot_pad_begin(m) + 248 + 8, rx_end = oot_pad_end(m);
     uint64_t page = (m->file_size + 0x3fff) & ~0x3fffULL;
     int64_t pages = ((int64_t)page - (int64_t)(stub & ~4095ULL)) / 4096;
     uint32_t veneer[3] = { 0x90000009 | (((uint32_t)pages & 3) << 29) | ((((uint32_t)pages >> 2) & 0x7ffff) << 5), 0xb9400129 | (((OOT_SCALE_CELL + (uint32_t)(page & 4095)) / 4) << 10), oot_step_branch(stub + 8, scale_site + 4) };
@@ -581,8 +622,8 @@ static void patch_oot_aspect(Module *m) {
     if (getenv("TOTK_EXPORT_IOS")) return;
     const uint64_t site = 0x4c5334; uint32_t have; memcpy(&have, m->base + site, 4);
     if (have != 0xbd414260) runtime_fail("OOT aspect site differs from verified update 131072");
-    uint64_t page = (m->file_size + 0x3fff) & ~0x3fffULL, rx_end = (m->text_end + 0x3fff) & ~0x3fffULL;
-    uint64_t stub = ((m->text_end + 15) & ~15ULL) + 248 + 8 + 16;
+    uint64_t page = (m->file_size + 0x3fff) & ~0x3fffULL, rx_end = oot_pad_end(m);
+    uint64_t stub = oot_pad_begin(m) + 248 + 8 + 16;
     int64_t pages = ((int64_t)page - (int64_t)((stub + 4) & ~4095ULL)) / 4096;
     uint32_t code[6] = {
         0xbd414260,                                                                                   /* ldr s0, [x19, #0x140] */
@@ -603,6 +644,8 @@ static void patch_oot_aspect(Module *m) {
     fprintf(stderr, "[oot] aspect veneer at main+0x%llx; ratio %g (0 = the game's 16:9)\n", (unsigned long long)site, r);
 }
 #include "oot_vr.h"   /* zeldaVR (TOTK_VR_CONTROL only): the head turns the gameplay view; uses oot_aspect_cell */
+#include "oot_prompt_cache.h"
+#include "oot_model_swap.h"   /* 模型选择 without the − menu: OoT Character Select's swap run from the frame step (Mac, OOT_MODEL_SWAP=0 off) */
 #endif
 #if defined(GAME_OOT) && TARGET_OS_IPHONE
 /* iOS (user 2026-11-09): the phone's resolution pick. The export wrote export_oot_fixed_res_ios's code in; the data page cell it
@@ -727,9 +770,14 @@ void runtime_game_patches(Module *m) {
     patch_pokopia_display(m);
 #elif defined(GAME_OOT) && !TARGET_OS_IPHONE
     patch_oot_timestep(m);
+    patch_oot_physics_steps(m);
+    oot_gohma_install(m);
     patch_oot_fixed_res(m);
     patch_oot_aspect(m);
     oot_vr_install(m);
+    oot_model_swap_install(m);
+    oot_prompt_install(m);
+    oot_note_wait_install(m);
     patch_oot_window_textures(m);
     patch_oot_render_target_pool(m);
     if (getenv("TOTK_EXPORT_IOS")) export_oot_fixed_res_ios(m);   /* only when exporting for the phone */

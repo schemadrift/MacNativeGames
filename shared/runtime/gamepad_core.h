@@ -67,8 +67,12 @@ static int settingsShortcutDown, settingsShortcutPending;
    soon as it is all down; from there the game gets no controller input until everything is released. A picked button
    drives nothing in the game. (Until 2026-10-29: L2 + R2 + L3 held for a second, user 2026-10-27.) */
 #define SETTINGS_CHORD ((1ull << 4) | (1ull << 5))
-static _Atomic int settingsButton = -1;   /* physical button (controller_map.h), -1 the chord */
-static uint64_t settings_trigger(void) { int b = atomic_load(&settingsButton); return b >= 0 ? 1ull << b : SETTINGS_CHORD; }
+static _Atomic int settingsButton = CONTROLLER_SETTINGS_CHORD;   /* physical button (controller_map.h), -1 the chord, -2 none */
+static inline int settings_trigger_down(uint64_t buttons, uint64_t trigger) { return trigger != 0 && (buttons & trigger) == trigger; }
+static uint64_t settings_trigger(void) {
+    int b = atomic_load(&settingsButton);
+    return b >= 0 ? 1ull << b : b == CONTROLLER_SETTINGS_CHORD ? SETTINGS_CHORD : 0;
+}
 static uint16_t controllerMap[CONTROLLER_BUTTONS];
 static uint8_t controllerModes[CONTROLLER_BUTTONS];
 static __weak GCController *rawLeftController, *rawRightController;
@@ -102,6 +106,10 @@ void runtime_gamepad_switch_capture(void *controller, int pressed) {
 }
 #if TARGET_OS_OSX
 static _Atomic int gamepadBackground, gamepadFocused = 1;
+#if TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
+#include "switch2_pro.h"
+static int switch2_accept_input(void) { return atomic_load(&gamepadFocused) || runtime_gamepad_background_enabled(); }
+#endif
 #endif
 
 /* Called on the main run loop by the already-open Switch HID motion stream. */
@@ -174,11 +182,20 @@ int runtime_gamepad_background_enabled(void) {
 #endif
 }
 #if TARGET_OS_OSX
+static void gamepad_focus_changed(void) {
+    int blocked = !atomic_load(&gamepadFocused) && !runtime_gamepad_background_enabled();
+#ifdef MNG_PHONE_GAMEPAD
+    // Unlike buttons, sensor samples do not pass through refresh_gamepads.
+    phoneMotionBlocked = blocked;
+    if (blocked) phone_motion_feed(NULL);
+#endif
+    if (blocked) runtime_gamepad_clear();
+    else refresh_gamepads();
+}
 static void gamepad_background_apply(int on) {
     atomic_store(&gamepadBackground, !!on);
     GCController.shouldMonitorBackgroundEvents = !!on;
-    if (!on && !atomic_load(&gamepadFocused)) runtime_gamepad_clear();
-    else refresh_gamepads();
+    gamepad_focus_changed();
 }
 static void load_gamepad_background(void) {
     char path[4096], word[64] = {0}, value[16], extra;
@@ -205,8 +222,7 @@ void runtime_gamepad_focus(int on) {
     uint64_t trace = gamepad_game_trace_row();
     if (trace) fprintf(stderr, GAMEPAD_TRACE_TAG " %llu t=%llu focus=%d background=%d system_background=%d\n",
         (unsigned long long)trace, (unsigned long long)runtime_now_ns(), !!on, runtime_gamepad_background_enabled(), GCController.shouldMonitorBackgroundEvents);
-    if (!on && !runtime_gamepad_background_enabled()) runtime_gamepad_clear();
-    else refresh_gamepads();
+    gamepad_focus_changed();
 #else
     (void)on;
 #endif
@@ -220,6 +236,9 @@ void runtime_controller_map_get(uint16_t *map, uint8_t *modes) {
 static void controller_map_changed(void) {
     gamepad_game_layout(controllerMap);
     gamepad_mapping_reset();
+    pthread_mutex_lock(&gamepadLock);
+    screenshotHold = (ControllerHold){0};
+    pthread_mutex_unlock(&gamepadLock);
     gamepad_gestures_changed();
     refresh_gamepads();
 }
@@ -263,7 +282,7 @@ static int face_by_position(GCController *controller) {
 static void gamepad_options_gesture(GCExtendedGamepad *pad) {
     GCControllerButtonInput *button = pad.buttonOptions;
     if (!button) return;
-    int used = controllerMap[11] != 0 || atomic_load(&settingsButton) == 11;
+    int used = controllerMap[11] != 0 || atomic_load(&settingsButton) == 11 || atomic_load(&screenshotButton) == 11;
     GCSystemGestureState wanted = used ? GCSystemGestureStateDisabled : GCSystemGestureStateEnabled;
     if (button.preferredSystemGestureState == wanted) return;
     button.preferredSystemGestureState = wanted;
@@ -272,6 +291,44 @@ static void gamepad_options_gesture(GCExtendedGamepad *pad) {
 static void gamepad_gestures_changed(void) {
     for (GCController *controller in GCController.controllers) gamepad_options_gesture(controller.extendedGamepad);
 }
+
+#ifdef RUNTIME_L2_DEADZONE   /* runtime.h: the game has the dead zone and its settings row */
+/* L2's dead zone (gamepad_layout.h gamepad_l2_pressed; main thread): TOTK_L2_DEADZONE decides when it holds a number (the
+   settings row greyed out), else l2-deadzone.txt, else the game's RUNTIME_L2_DEADZONE. A pick is saved and acts at once. */
+static int l2Deadzone = -1;   /* -1: not read yet */
+static int l2_deadzone_env(void) { const char *e = getenv("TOTK_L2_DEADZONE"); return e ? gamepad_l2_parse(e) : -1; }
+int runtime_l2_deadzone_locked(void) { return l2_deadzone_env() >= 0; }
+int runtime_l2_deadzone(void) {
+    int env = l2_deadzone_env();
+    if (env >= 0) return env;
+    if (l2Deadzone >= 0) return l2Deadzone;
+    char path[4096], word[64] = {0};
+    if (setting_read("l2-deadzone.txt", word, sizeof word, path, sizeof path)) {
+        l2Deadzone = gamepad_l2_parse(word);
+        if (l2Deadzone < 0) fprintf(stderr, "[totk-input] %s: not a number from 0 to %d; L2 dead zone %d %%\n", path, GAMEPAD_L2_DEADZONE_MAX, RUNTIME_L2_DEADZONE);
+    }
+    if (l2Deadzone < 0) l2Deadzone = RUNTIME_L2_DEADZONE;
+    return l2Deadzone;
+}
+void runtime_l2_deadzone_set(int percent) {
+    if (runtime_l2_deadzone_locked() || percent < 0 || percent > GAMEPAD_L2_DEADZONE_MAX) return;
+    l2Deadzone = percent;
+    char word[8]; snprintf(word, sizeof word, "%d", percent);
+    setting_write("l2-deadzone.txt", word, "L2 dead zone");
+    fprintf(stderr, "[totk-input] L2 dead zone %d %% (settings)\n", percent);
+    refresh_gamepads();
+}
+static BOOL l2_held(GCExtendedGamepad *pad) {
+    static NSHashTable<GCExtendedGamepad *> *down;   /* the controllers whose L2 counts as pressed */
+    int deadzone = runtime_l2_deadzone();
+    if (!down) down = [NSHashTable weakObjectsHashTable];
+    BOOL held = deadzone ? gamepad_l2_pressed([down containsObject:pad], pad.leftTrigger.value, deadzone) : pad.leftTrigger.isPressed;
+    if (held) [down addObject:pad]; else [down removeObject:pad];
+    return held;
+}
+#else
+static inline BOOL l2_held(GCExtendedGamepad *pad) { return pad.leftTrigger.isPressed; }
+#endif
 
 /* The physical buttons held, bit i = controller_physical_names[i]; the face buttons by where they sit
    (gamepad_face_positions), so one layout file means the same buttons on every controller. */
@@ -283,8 +340,8 @@ static uint64_t gamepad_buttons(GCExtendedGamepad *pad, int by_position) {
     if (pad.rightShoulder.isPressed) buttons |= 1ULL << 7;
     /* ZL / ZR: GameController counts a DualSense trigger as pressed from its first step of travel (value > 0, 1/255) and
        released at 0, with no chatter in between and nothing from a finger resting on it (measured over Bluetooth on macOS
-       27.2, 2026-10-27), so a threshold of our own could only make the bow draw later. */
-    if (pad.leftTrigger.isPressed) buttons |= 1ULL << 8;
+       27.2, 2026-10-27), so a threshold of our own could only make the bow draw later. L2 can have a dead zone (l2_held). */
+    if (l2_held(pad)) buttons |= 1ULL << 8;
     if (pad.rightTrigger.isPressed) buttons |= 1ULL << 9;
     if (pad.buttonMenu.isPressed) buttons |= 1ULL << 10;
     if (pad.buttonOptions.isPressed) buttons |= 1ULL << 11;
@@ -300,12 +357,17 @@ static uint64_t gamepad_buttons(GCExtendedGamepad *pad, int by_position) {
 #include "gamepad_hid_pad.h"   /* hidPad: the generic HID pads (macOS) */
 #include "gamepad_mouse.h"     /* mouse mode, where the game has it */
 
-/* The settings panel's button (key bindings): -1 the L3 + R3 chord, else the physical button, saved in
+/* The settings panel's button (key bindings): -1 the L3 + R3 chord, -2 none ("none"), else the physical button, saved in
    controller-settings.txt by its controls.txt name; -1 removes the file. */
 static void load_settings_button(void) {
     char path[4096], word[32] = {0};
     if (!setting_read("controller-settings.txt", word, sizeof word, path, sizeof path)) return;
     word[strcspn(word, " \t\r\n")] = 0;
+    if (!strcasecmp(word, "none")) {
+        atomic_store(&settingsButton, CONTROLLER_SETTINGS_NONE);
+        fprintf(stderr, "[totk-input] settings panel button: none (%s)\n", path);
+        return;
+    }
     for (int i = 0; i <= CONTROLLER_SWITCH_BUTTONS; i++)   /* the controller's buttons and the touchpad, not the mouse's */
         if (!strcasecmp(word, controller_physical_names[i])) {
             atomic_store(&settingsButton, i);
@@ -330,7 +392,7 @@ static void load_screenshot_button(void) {
     for (int i = 0; i <= CONTROLLER_SWITCH_BUTTONS; i++)   /* the controller's buttons and the touchpad, not the mouse's */
         if (!strcasecmp(word, controller_physical_names[i])) {
             atomic_store(&screenshotButton, i);
-            fprintf(stderr, "[totk-input] screenshot button: %s held %d s (%s)\n", controller_physical_names[i], CONTROLLER_SCREENSHOT_HOLD_MS / 1000, path);
+            fprintf(stderr, "[totk-input] screenshot button: %s (%s)\n", controller_physical_names[i], path);
             return;
         }
     fprintf(stderr, "[totk-input] %s: not a controller button; the screenshot stays on the %s\n", path,
@@ -347,17 +409,19 @@ void runtime_gamepad_screenshot_button_set(int physical) {
     if (physical == CONTROLLER_SCREENSHOT_DEFAULT) runtime_setting_remove("controller-screenshot.txt");
     else setting_write("controller-screenshot.txt", physical < 0 ? "none" : controller_physical_names[physical], "screenshot button");
     fprintf(stderr, "[totk-input] screenshot button: %s\n", physical < 0 ? "none" : controller_physical_names[physical]);
+    gamepad_gestures_changed();
 }
 void runtime_gamepad_settings_button_set(int physical) {
     if (physical > CONTROLLER_SWITCH_BUTTONS) return;
-    if (physical < 0) physical = -1;
+    if (physical < CONTROLLER_SETTINGS_NONE) physical = CONTROLLER_SETTINGS_CHORD;
     atomic_store(&settingsButton, physical);
     pthread_mutex_lock(&gamepadLock);
     settingsShortcutDown = settings_chord_held();
+    screenshotHold = (ControllerHold){0};
     pthread_mutex_unlock(&gamepadLock);
-    if (physical < 0) runtime_setting_remove("controller-settings.txt");
-    else setting_write("controller-settings.txt", controller_physical_names[physical], "settings panel button");
-    fprintf(stderr, "[totk-input] settings panel button: %s\n", physical < 0 ? "L3 + R3" : controller_physical_names[physical]);
+    if (physical == CONTROLLER_SETTINGS_CHORD) runtime_setting_remove("controller-settings.txt");
+    else setting_write("controller-settings.txt", physical == CONTROLLER_SETTINGS_NONE ? "none" : controller_physical_names[physical], "settings panel button");
+    fprintf(stderr, "[totk-input] settings panel button: %s\n", physical == CONTROLLER_SETTINGS_NONE ? "none" : physical == CONTROLLER_SETTINGS_CHORD ? "L3 + R3" : controller_physical_names[physical]);
     gamepad_gestures_changed();
     refresh_gamepads();
 }
@@ -430,6 +494,9 @@ int runtime_gamepad_type(int *detected) {
     for (GCController *controller in GCController.controllers)
         if (controller.extendedGamepad) { found = gamepad_type_detect(controller.productCategory.UTF8String, controller.vendorName.UTF8String); break; }
 #if TARGET_OS_OSX
+#if TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
+    if (found < 0 && switch2_pro_connected()) found = GAMEPAD_TYPE_SWITCH;
+#endif
     if (found < 0 && hidPad.present) found = GAMEPAD_TYPE_SWITCH;   /* the generic HID pads are Switch-style */
 #endif
     if (detected) *detected = found;
@@ -571,6 +638,7 @@ static void gamepad_start_gc(void) {
                    usingBlock:^(NSNotification *notification) { detach_keyboard(notification.object); }];
     attach_keyboard(GCKeyboard.coalescedKeyboard);
 #endif
+    mouse_auto_start();   /* now the controllers are known: mouse mode by itself where nothing is picked (gamepad_mouse.h) */
 }
 
 void runtime_gamepad_start(void) {
@@ -583,6 +651,9 @@ void runtime_gamepad_start(void) {
     mouse_start();
     dsu_start();   /* subscribe without taking motion away from native controllers */
     hid_pad_start();
+#if TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
+    switch2_pro_start(refresh_gamepads, switch2_accept_input);
+#endif
     dispatch_queue_t bg = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     __block atomic_int answered = 0;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), bg, ^{

@@ -6,6 +6,7 @@ import SwiftUI
 @main
 enum Launcher {
     static func main() {
+        MetalHud.stayOff()   // before anything uses Metal
         coverAddOn?.commandLine()
         BuilderApp.main()
     }
@@ -16,14 +17,16 @@ struct BuilderApp: App {
     @StateObject private var model = Model()
 
     var body: some Scene {
-        Window(Self.windowTitle, id: "main") {
+        Window(Self.windowTitle(code: nil), id: "main") {
             ContentView()
+                .navigationTitle(Self.windowTitle(code: model.codeNumbers.here))   // follows the code in use
                 .frame(minWidth: 640, minHeight: 620)
                 // where the version label was: the 新功能 / 这次更新 button (WhatsNew.swift), the Launcher's own update in
-                // progress left of it (LauncherUpdate.swift)
+                // progress left of it (LauncherUpdate.swift), and new code got outside a build (CodeUpdate.swift)
                 .overlay(alignment: .bottomTrailing) {
-                    HStack(spacing: 0) { LauncherUpdateProgress(); WhatsNewButton() }
+                    HStack(spacing: 0) { CodeUpdateProgress(); LauncherUpdateProgress(); WhatsNewButton() }
                 }
+                .onDrop(of: [.fileURL], delegate: CodeFileDrop { model.getCode($0) })   // a code update (CodeUpdate.swift)
                 .environmentObject(model)
         }
         // the size it opens at the first time (user 2026-12-04, a screenshot of the window as they had it: "launcher 默认大小
@@ -38,10 +41,10 @@ struct BuilderApp: App {
     /// title 上"; until then a label at the window's bottom right, 2026-11-17), from its Info.plist (make_app.py: the
     /// release's --version). Only a release has a version ("版本号 不对？？？" — a Launcher built from a checkout said
     /// 1.0.0): one built here names its bundled code's commit instead.
-    static var windowTitle: String {
+    static func windowTitle(code: Int?) -> String {
         let info = Bundle.main.infoDictionary ?? [:]
         return T.windowTitle(release: Paths.isRelease, version: info["CFBundleShortVersionString"] as? String ?? "?",
-                             commit: (info["MNGSourceCommit"] as? String).map { String($0.prefix(8)) } ?? "?")
+                             commit: (info["MNGSourceCommit"] as? String).map { String($0.prefix(8)) } ?? "?", code: code)
     }
 }
 
@@ -65,6 +68,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)   // a bare executable (swift run) gets a Dock icon and focus too
         NSApp.activate(ignoringOtherApps: true)
         UsageStats.start()   // the day's report of active players, unless turned off (UsageStats.swift)
+        ErrorReports.start()   // build errors and game crashes to the site, at the start and every ten minutes (UsageStats.swift)
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }

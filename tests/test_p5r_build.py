@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 GAME = ROOT / 'games/p5r'
 sys.path.insert(0, str(ROOT))
 
+from answering_app import answering  # noqa: E402
 from tools.builder import progress  # noqa: E402
 
 ASIA, ASIA_UPDATE = '01004B10157F2000', '01004B10157F2800'
@@ -184,10 +185,11 @@ class Wrapper(unittest.TestCase):
                       '-o', str(self.out)], 'outside the checkout')
         self.refused(self.argv()[:-1] + [str(self.tmp / 'Persona 5 Royal')], 'must end in .app')
 
-    def test_the_update_without_game_files_is_refused(self):
+    def test_an_update_without_an_earlier_build_is_refused(self):
+        """What it does with one: tests/test_p5r_update.py."""
         code, _, err = self.run_main(['--update-app', str(self.out), str(self.work)])
         self.assertEqual(code, 1)
-        self.assertIn('ERROR: Persona 5 Royal has no update without its game files', err)
+        self.assertIn('ERROR: the app has no readable Info.plist: a full build is required', err)
 
     def test_progress_comes_out_as_the_launcher_s_stages(self):
         code, out, err = self.run_main(self.argv())
@@ -306,6 +308,15 @@ class TheMissingSeed(unittest.TestCase):
         make = (GAME / 'Makefile').read_text()
         self.assertIn(f'SPIRV_CROSS_COMMIT := {self.script.SPIRV_CROSS[1]}', make)
 
+    def test_spirv_cross_comes_through_the_shared_fetch(self):
+        from tools.deps import core
+        with mock.patch.object(core, 'git_fetch') as fetch:
+            self.script.spirv_cross(self.tmp / 'work')
+            fetch.assert_called_once_with(*self.script.SPIRV_CROSS, self.tmp / 'work/src/SPIRV-Cross')
+            fetch.side_effect = core.DepsError('no such commit')
+            with self.assertRaisesRegex(self.script.Stop, 'no such commit'):
+                self.script.spirv_cross(self.tmp / 'work')
+
     def test_the_requirements_are_carried_pins(self):
         wanted = [l.split('#')[0].strip() for l in (GAME / 'requirements.txt').read_text().splitlines() if l.split('#')[0].strip()]
         carried = {l.split('#')[0].strip() for l in (ROOT / 'games/ori/requirements.txt').read_text().splitlines()}
@@ -335,9 +346,9 @@ class TheApp(unittest.TestCase):
     def test_partial_then_swap(self):
         seen = []
 
-        def assemble(stage, files, icon, record):
+        def assemble(stage, files, icon, record, work):
             seen.append((stage.name, (self.out / 'Contents/old').is_file()))
-            (stage / 'Contents').mkdir(parents=True)
+            answering(stage)
             (stage / 'Contents/new').write_text('new')
         self.package_with(assemble)
         self.assertEqual(seen, [('Persona 5 Royal.app.partial', True)])   # the old app there while the new one is made
@@ -346,7 +357,7 @@ class TheApp(unittest.TestCase):
         self.assertFalse(self.out.with_name('Persona 5 Royal.app.partial').exists())
 
     def test_a_failed_assembly_leaves_the_old_app(self):
-        def assemble(stage, files, icon, record):
+        def assemble(stage, files, icon, record, work):
             (stage / 'Contents').mkdir(parents=True)
             raise ValueError('no runtime')
         with self.assertRaises(ValueError):
@@ -359,17 +370,21 @@ class TheApp(unittest.TestCase):
         self.assertEqual((build.APP_NAME, build.BUNDLE_ID), (self.package.NAME, self.package.BUNDLE_ID))
         self.assertEqual(build.BUNDLE_ID, 'org.macnativegames.p5r')
         source = (GAME / 'scripts/package_app.py').read_text()
-        self.assertIn('bundle.sign(stage, BUNDLE_ID, deep=True)', source)
+        # without --deep: the GameData bundle keeps its own signature, sealed by its cdhash (tools/port_app/game_data.py)
+        self.assertIn('bundle.sign(stage, BUNDLE_ID, deep=False)', source)
         self.assertIn('with bundle.staged(output) as stage:', source)
         from tools.port_app import bundle
         calls = []
         with mock.patch.object(bundle.subprocess, 'run', side_effect=lambda cmd, **kw: calls.append(cmd) or
                                mock.Mock(returncode=0)):
-            bundle.sign(self.out, build.BUNDLE_ID, deep=True)
+            bundle.sign(self.out, build.BUNDLE_ID, deep=False)
         self.assertIn('-r=designated => identifier "org.macnativegames.p5r"', calls[0])
         record = bundle.update_record(self.work, ROOT, '/work/venv/bin/python')
+        number = bundle.code_number.number_of(ROOT)
         self.assertEqual(record, {'MNGSourceRepo': str(ROOT), 'MNGWorkFolder': str(self.work),
-                                  'MNGBuildPython': '/work/venv/bin/python'})
+                                  'MNGBuildPython': '/work/venv/bin/python', 'MNGSourceCommit': bundle.source_commit(ROOT),
+                                  # none in a clone without the whole history (GitHub's)
+                                  **({'MNGCodeNumber': str(number)} if number else {})})
 
 
 if __name__ == '__main__':

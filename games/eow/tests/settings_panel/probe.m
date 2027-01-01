@@ -41,7 +41,7 @@ static int fakeSettingsCapture, fakeSettingsShortcut = 1, fakeSettingsButton = -
 void runtime_gamepad_text_capture(int on) { fakeSettingsCapture = !!on; }
 void runtime_gamepad_settings_enable(int on) { fakeSettingsShortcut = on; }
 int runtime_gamepad_settings_button(void) { return fakeSettingsButton; }
-void runtime_gamepad_settings_button_set(int physical) { fakeSettingsButton = physical < 0 ? -1 : physical; }
+void runtime_gamepad_settings_button_set(int physical) { fakeSettingsButton = physical < CONTROLLER_SETTINGS_NONE ? CONTROLLER_SETTINGS_CHORD : physical; }
 static uint16_t fakeMap[CONTROLLER_BUTTONS]; static uint8_t fakeModes[CONTROLLER_BUTTONS];
 void runtime_controller_map_get(uint16_t *map, uint8_t *modes) { memcpy(map, fakeMap, sizeof fakeMap); memcpy(modes, fakeModes, sizeof fakeModes); }
 void runtime_controller_map_set(const uint16_t *map, const uint8_t *modes) { memcpy(fakeMap, map, sizeof fakeMap); memcpy(fakeModes, modes, sizeof fakeModes); }
@@ -161,13 +161,13 @@ int main(int argc, const char **argv) { @autoreleasepool {
     assert(settings_tab_page(2) == SETTINGS_PAGE_EFFECTS && settings_tab_page(3) == SETTINGS_PAGE_BINDINGS &&
            settings_tab_page(4) == SETTINGS_PAGE_BOARD && settings_tab_page(5) == SETTINGS_PAGE_SHOTS);
 
-    /* Echoes of Wisdom's rows: Display 4, Input 6 (controller type, rumble, the 4 DSU rows), Effects 1 (the picture). */
+    /* Echoes of Wisdom's rows: Display 4, Input 7 (the phone controller, controller type, rumble, the 4 DSU rows), Effects 1 (the picture). */
     { NSArray *display = @[@"Overlay", @"FPS graph", @"Frame rate", @"Frame interpolation (MetalFX)"];
       assert(same_titles(SETTINGS_PAGE_DISPLAY, display));
-      NSArray *input = @[@"Controller type", @"Rumble", @"DSU input", @"DSU server", @"DSU controller slot", @"DSU status"];
+      NSArray *input = @[@"Phone as a controller (scan a code)", @"Controller type", @"Rumble", @"DSU input", @"DSU server", @"DSU controller slot", @"DSU status"];
       assert(same_titles(SETTINGS_PAGE_INPUT, input));
       assert(same_titles(SETTINGS_PAGE_EFFECTS, @[@"Picture"]));
-      assert(settingsPanel.allRows.count == 11); }
+      assert(settingsPanel.allRows.count == 12); }
 
     /* The overlay: the Zelda games' four choices; FPS + playtime and the corner box. */
     assert([choices(@"Overlay") isEqualToArray:(@[@"Off", @"Bare FPS", @"FPS + playtime", @"All", @"FPS and frame debug info"])]);   /* user 2026-11-18 */
@@ -214,7 +214,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     g_settings_bindings_list = YES; [settingsPanel selectPage:SETTINGS_PAGE_BINDINGS]; tick();
     assert(!settingsPanel.drawings && settingsPanel.page == SETTINGS_PAGE_BINDINGS);
     fakePadType = GAMEPAD_TYPE_AUTO; [settingsPanel refreshBindings];
-    assert(titled(box(KEYMAP_SCREENSHOT, 0), @"P") && titled(box(KEYMAP_SCREENSHOT, 1), @"—") && titled(box(KEYMAP_SCREENSHOT, 2), @"Touchpad held 3 s"));
+    assert(titled(box(KEYMAP_SCREENSHOT, 0), @"P") && titled(box(KEYMAP_SCREENSHOT, 1), @"—") && titled(box(KEYMAP_SCREENSHOT, 2), @"Touchpad (hold 3 s)"));
     assert(titled(box(KEYMAP_A, 0), @"J") && titled(box(KEYMAP_A, 1), @"—") && titled(box(KEYMAP_B, 0), @"K") && titled(box(KEYMAP_B, 1), @"Space"));
     assert(titled(box(SETTINGS_BIND_PANEL, 0), @"1"));
     [settingsPanel beginCapture:box(KEYMAP_SCREENSHOT, 2)]; [settingsPanel bindPad:11]; assert(fakeShotButton == 11);
@@ -232,10 +232,9 @@ int main(int argc, const char **argv) { @autoreleasepool {
     /* Keys 2-4 drive nothing (they were shortcuts before the panel). */
     for (unsigned short k = 19; k <= 21; k++) { key_event(k, YES); assert(!heldOut.buttons && !settingsOpen); key_event(k, NO); }
     press(18); assert(settingsOpen && settingsPanel.page == SETTINGS_PAGE_BINDINGS);
-    /* The drawings: the screenshot is one of the controller buttons' actions. */
-    { NSMenu *actions = [settingsPanel menuForInput:3 pad:YES]; BOOL shot = NO;
-      for (NSMenuItem *i in actions.itemArray) if (i.action && i.tag == KEYMAP_SCREENSHOT) shot = [i.title isEqualToString:@"Screenshot (hold 3 s)"];
-      assert(shot); }
+    /* The drawings: the per-button menu has only game actions; screenshot and settings panel live below the diagram. */
+    { NSMenu *actions = [settingsPanel menuForInput:3 pad:YES];
+      for (NSMenuItem *i in actions.itemArray) if (i.action) assert(i.tag < KEYMAP_SWITCH_BUTTONS); }
 
     /* 性能排行榜 and 截图分享: a run without the launcher's folder takes part in neither, and their switches stay off;
        the 截屏 button is the capture button's own request. 访问主页 names this game. */

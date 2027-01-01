@@ -40,6 +40,7 @@
 //  - On M5 Pro / M5 Max (macOS 27) the scaler runs its network on the Neural Engine: that work is on the command buffer's
 //    timeline (the GPU waits for it) but not on the GPU's cores.
 #import <MetalFX/MetalFX.h>
+#include "gfx_retired.h"
 #include "nvn_counted.h"
 #include <dispatch/dispatch.h>
 #include <math.h>
@@ -96,31 +97,24 @@ static struct {
     id<MTL4FXTemporalScaler> sc; NSUInteger w, h; MTLPixelFormat fmt;
     id<MTLTexture> out, mv, react, dh[2]; int dh_i;   // dh: the depth of this and of the last frame (reactive mask)
     id<MTLComputePipelineState> mv_ps; id<MTL4ArgumentTable> args[TAA_SLOTS]; id<MTLBuffer> par[TAA_SLOTS]; int slot;
-    __unsafe_unretained id<MTLTexture> depth;   // this frame's G-buffer depth (the game's texture, alive for the frame)
+    /* Held until the frame's end (taa_frame_end): the game's textures are given back when the submissions that used them
+       complete, not when the frame does, and a slow frame has many submissions (crash report 2165, 2026-12-31: the scene
+       depth was freed within the frame, -[NvProg width] at the next pass). */
+    id<MTLTexture> depth;   // this frame's G-buffer depth (the game's texture)
     double cam[84], prev[84]; int cam_ok, prev_ok, jit_pass, failed;
     int active, jit_ok, jit_used;   // active: latched from key 5 at frame end; jit_ok: this frame may jitter (see taa_frame_end)
     int up;                         // latched with active: this frame's temporal pass is the upscale (tup_encode), not key 5's
     uint64_t retry_at;              // a scaler that could not be built is tried again from this frame on
     unsigned jit_i, phases; double jx, jy;   // phases: of the Halton jitter, 16 for key 5, ceil(8 x scale^2) when upscaling
-    __unsafe_unretained id<MTLTexture> last_src; uint64_t frame, encoded_frame;
+    id<MTLTexture> last_src; uint64_t frame, encoded_frame;   // last_src: the scene encoded last, held as depth is, to the end of the next frame
     uint64_t done, resets, missing;
     /* The fast resolve (see the header): its pipeline and argument tables, its two outputs (each frame reads the other as
        its history), the size they have, and the output of the frame encoded last (the compose shader may come twice). */
     int fast, fast_failed; id<MTLComputePipelineState> rs_ps; id<MTL4ArgumentTable> rargs[TAA_SLOTS];
     id<MTLTexture> fo[2], last_out; int fo_i; NSUInteger fw, fh; uint64_t fast_done;
-    /* Each size change retires the scaler and seven textures. Keep every one alive for the in-flight frames. */
-    struct { id obj; uint64_t frame; } old[TAA_OLD * 8]; int nold;
+    gfx_retired old;   // replaced scalers, textures and pipelines, alive for the in-flight frames (gfx_retired.h)
 } g;
-static void keep_old(id obj) {   // released (and dropped from the residency set) TAA_OLD frames later, when the GPU is done with it
-    if (!obj) return;
-    int dropped = 0;
-    for (int i = 0; i < g.nold; i++) if (g.frame - g.old[i].frame >= TAA_OLD) {
-        if ([g.old[i].obj conformsToProtocol:@protocol(MTLAllocation)]) { [g.rs removeAllocation:g.old[i].obj]; dropped = 1; }
-        g.old[i] = g.old[--g.nold]; i--;
-    }
-    if (dropped) [g.rs commit];
-    if (g.nold < (int)(sizeof g.old / sizeof *g.old)) g.old[g.nold++] = (__typeof__(g.old[0])){obj, g.frame};
-}
+static void keep_old(id obj) { gfx_retired_add(&g.old, obj, g.frame); }   // released TAA_OLD frames later, at a frame's end, when the GPU is done with it
 
 static _Atomic int g_on = -1;
 /* Frames anti-aliased so far: the panel shows key 5 as on but not in effect while none is (a game version whose compose
@@ -419,6 +413,10 @@ static int camera_cut(void) {
 id<MTLTexture> taa_encode(id<MTL4CommandBuffer> cb, id<MTLTexture> src) {
     if (!g.active || g.up || g.frame < g.retry_at || !cb || !src || src.textureType != MTLTextureType2D) return nil;
     if (g.encoded_frame == g.frame + 1 && src == g.last_src) return g.last_out;   // the compose shader again in the same frame
+    /* One scene a frame, the one the G-buffer depth belongs to. A second compose draw in the frame reads a picture the first
+       one made (for some frames after a video, and when a menu opens; with HDR on it has another format, and the scaler was built
+       again twice a frame): it is anti-aliased already. The temporal upscale has the same rule. */
+    if (g.encoded_frame == g.frame + 1) return nil;
     id<MTLTexture> depth = g.depth;
     if (!depth || !g.cam_ok || depth.width != src.width || depth.height != src.height) { g.missing++; g.prev_ok = 0; return nil; }
     int fast = g.fast && !g.fast_failed;
@@ -893,7 +891,8 @@ void taa_frame_end(void) {
     if (sw) { g.active = want; g.up = up; g.prev_ok = 0; u.reset_why = "switched on"; }
     int fast = taa_fast_enabled();
     if (fast != g.fast) { g.fast = fast; g.prev_ok = 0; }   // the other resolve starts its history afresh
-    g.frame++; g.depth = nil; g.cam_ok = 0; g.jit_pass = 0; g.jit_used = 0;
+    g.frame++; gfx_retired_sweep(&g.old, g.rs, g.frame, TAA_OLD); g.depth = nil; g.cam_ok = 0; g.jit_pass = 0; g.jit_used = 0;
+    if (g.encoded_frame != g.frame) g.last_src = nil;   // nothing was encoded in the frame that ended
     /* The geometry is jittered only after a frame MetalFX took: when it cannot run (no Metal 4 temporal scaler, a scaler
        not built yet, no camera), a moved picture with nothing to smooth it would shake. */
     g.jit_ok = !sw && g.active && !g.failed && g.frame >= g.retry_at && g.encoded_frame == g.frame;   // nor right after a switch: the other pass may not run yet
@@ -1158,7 +1157,7 @@ static int dlss_fast_encode(id<MTL4CommandBuffer> cb,
                 ? MTLLoadActionDontCare : MTLLoadActionLoad;
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTL4RenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
-            [re barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+            [re barrierAfterQueueStages:MTLStageDispatch | MTLStageBlit beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
             [re setViewport:(MTLViewport){(double)a->base_o[0], (double)a->base_o[1], (double)iw, (double)ih, 0.0, 1.0}];
             [re setRenderPipelineState:ps];
             [re setArgumentTable:g_dm.cargs[cs] atStages:MTLRenderStageFragment];
@@ -1381,7 +1380,12 @@ int dlss_mfx_encode(id<MTL4CommandBuffer> cb,
 
     // Barrier + optional input staging + fence for MetalFX
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    MTLStages pre_before = (need_c_stage || need_d_stage || need_m_stage || need_b_stage ? MTLStageBlit : 0) |
+                           (e->depth_extract ? MTLStageDispatch : 0);
+    if (!pre_before) pre_before = MTLStageDispatch;
+    [ce barrierAfterQueueStages:MTLStageFragment | MTLStageDispatch | MTLStageBlit
+                   beforeStages:pre_before
+              visibilityOptions:MTL4VisibilityOptionDevice];
     if (need_c_stage)
         [ce copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(a->base_c[0], a->base_c[1], 0)
                  sourceSize:MTLSizeMake(iw, ih, 1) toTexture:e->col_tmp destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
@@ -1453,7 +1457,7 @@ int dlss_mfx_encode(id<MTL4CommandBuffer> cb,
     if (!direct_out) {
         if (sc_out.pixelFormat == output.pixelFormat) {
             id<MTL4ComputeCommandEncoder> c2 = [cb computeCommandEncoder];
-            [c2 barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+            [c2 barrierAfterQueueStages:MTLStageDispatch | MTLStageBlit beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
             [c2 copyFromTexture:sc_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                      sourceSize:MTLSizeMake(ow, oh, 1) toTexture:output destinationSlice:0 destinationLevel:0
               destinationOrigin:MTLOriginMake(a->base_o[0], a->base_o[1], 0)];
@@ -1469,7 +1473,7 @@ int dlss_mfx_encode(id<MTL4CommandBuffer> cb,
                 ? MTLLoadActionDontCare : MTLLoadActionLoad;
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTL4RenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
-            [re barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+            [re barrierAfterQueueStages:MTLStageDispatch | MTLStageBlit beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
             [re setViewport:(MTLViewport){(double)a->base_o[0], (double)a->base_o[1], (double)ow, (double)oh, 0.0, 1.0}];
             [re setRenderPipelineState:ps];
             [re setArgumentTable:g_dm.cargs[s] atStages:MTLRenderStageFragment];

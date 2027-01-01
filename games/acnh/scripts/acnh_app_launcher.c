@@ -9,6 +9,9 @@
 #ifndef ACNH_DATA_FOLDER
 #error "ACNH_DATA_FOLDER: the packager passes the version's data folder name"
 #endif
+#ifndef ACNH_MODS_VERSION
+#error "ACNH_MODS_VERSION: the packager passes the version's mods folder key (acnh121, acnh301 or acnh303)"
+#endif
 
 int main(int argc, char **argv) {
     int check = launcher_check_asked(argc, argv, "Animal Crossing");
@@ -53,8 +56,18 @@ int main(int argc, char **argv) {
     char dlc[PATH_MAX]; launcher_join(dlc, b.game, "dlc");
     setenv("ACNH_DLC_DIR", dlc, 1);
     setenv("TOTK_CONTROLS", d.controls, 1);
+    /* The player's RomFS mods (docs/mods.md): this version's folder under the data folder, as the other ports';
+       runtime/romfs.c reads TOTK_ROMFS_MODS and validates each file against its manifest.tsv. */
+    char mods[PATH_MAX];
+    launcher_join(mods, d.data, "mods/" ACNH_MODS_VERSION);
+    setenv("TOTK_ROMFS_MODS", mods, 0);
     setenv("TOTK_MOVIE_PACE", "0", 1);
     setenv("TOTK_SHADER_ASYNC", "0", 0);
+    /* Shader variants and pipelines the game met that the app's shader list lacks, sent to the shader inbox when the
+       settings panel's switch is on (totk_contrib_upload.h, GAME_INBOX_ID "acnh"; the data folder is this game's own):
+       identifiers only. As Mario Kart 8 Deluxe's launcher (games/mk8dx/app/launcher.c). */
+    char contrib[PATH_MAX]; launcher_join(contrib, d.data, "shader-list-contribution.txt");
+    setenv("TOTK_SHADER_CONTRIB", contrib, 0);
     /* MetalFX upscaling stays off unless the settings panel's Picture row (graphics-output.txt) turns it on;
        TOTK_MFX_UPSCALE / TOTK_MFX_OUTPUT given to the app still decide first. */
     /* The game's language: runtime/services.c reads the Mac's first preferred language itself when no TOTK_LOCALE is

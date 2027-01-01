@@ -252,6 +252,9 @@ class ShaderMode(unittest.TestCase):
         (tree / 'extracted/oot/romfs').mkdir(parents=True)
         (tree / 'extracted/oot/romfs/index.json').write_text('{}')
         (tree / 'rewritten/oot').mkdir(parents=True)
+        for path in ('build/shader-map.tsv', 'extracted/oot/elf/main.elf', 'rewritten/oot/main.patched.bin', 'rewritten/oot/main.fixups.tsv'):
+            (tree / path).parent.mkdir(parents=True, exist_ok=True)
+            (tree / path).write_text('')
         with mock.patch.object(self.build, 'sha', return_value='x'), \
                 mock.patch.object(self.build.json, 'loads', return_value={'rewritten_sha256': {'main.patched.bin': 'x'}}):
             self.assertEqual(self.build.update_blocker(work, 'title'), '')
@@ -261,6 +264,17 @@ class ShaderMode(unittest.TestCase):
         text = (GAME / 'build.py').read_text()
         self.assertIn("info['MNGShaders']=mode", text)
         self.assertIn("package_app(work,tree,app,'library' if folder else 'app',folder,shared=listfile,mode='full')", text)
+
+
+class ShadersLoadedAhead(unittest.TestCase):
+    """TOTK_SHADER_PREFETCH loads libraries the App carries; an App without them would compile thousands from source."""
+
+    def test_only_an_app_with_every_shader_turns_it_on(self):
+        text = (GAME / 'app/launcher.m').read_text()
+        self.assertEqual(text.count('"TOTK_SHADER_PREFETCH"'), 1)
+        line = next(l for l in text.splitlines() if '"TOTK_SHADER_PREFETCH"' in l)
+        self.assertIn('[shaders isEqualToString:@"full"]', line)
+        self.assertIn('setenv("TOTK_SHADER_PREFETCH", "1", 0)', line)   # 0: a value already set, such as =0, is kept
 
 
 class QuickAppContributesNothing(unittest.TestCase):
@@ -337,7 +351,7 @@ class QuickStartCarriesDiagnostics(unittest.TestCase):
     # every upload, GPU render and write-back, so a ground that turns to crossed streaks in play can be traced in that
     # very game (issues_lessons.md 2026-12-02, a tile normal map left empty)
     SWITCHES = ('TOTK_DEBUG_LOG', 'TOTK_LONGFRAME_DETAIL', 'TOTK_SVC_STATS', 'TOTK_SURVEY_SHADER_LOG', 'DM_NVN_TSV', 'DM_NVN_UPTIME',
-                'DM_NVN_TILELOG')
+                'DM_NVN_TILELOG', 'TOTK_WINDOW_DIAG')
 
     def parts(self):
         text = (GAME / 'app/launcher.m').read_text()

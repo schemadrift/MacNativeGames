@@ -6,6 +6,7 @@
 #include <assert.h>
 #import <MetalFX/MetalFX.h>
 #include "../../third_party/d2r_gfx/gfx/nvn/odyssey_gfx.h"
+#include "../../../../tests/phone_probe.h"
 
 static int fakeDisplayHz = 120;   /* the window's screen; 0 = not sampled yet */
 int mtl_display_hz(void) { return fakeDisplayHz; }
@@ -92,9 +93,9 @@ static uint16_t fakeMap[CONTROLLER_BUTTONS]; static uint8_t fakeModes[CONTROLLER
 void runtime_controller_map_get(uint16_t *map, uint8_t *modes) { memcpy(map, fakeMap, sizeof fakeMap); memcpy(modes, fakeModes, sizeof fakeModes); }
 void runtime_controller_map_set(const uint16_t *map, const uint8_t *modes) { memcpy(fakeMap, map, sizeof fakeMap); memcpy(fakeModes, modes, sizeof fakeModes); }
 void runtime_controller_map_reset(void) { controller_map_default(fakeMap, fakeModes); }
-static int fakeSettingsButton = -1;   /* gamepad.m's settings panel button (-1 L3 + R3) */
+static int fakeSettingsButton = CONTROLLER_SETTINGS_CHORD;   /* gamepad.m's settings panel button (-1 L3 + R3, -2 off) */
 int runtime_gamepad_settings_button(void) { return fakeSettingsButton; }
-void runtime_gamepad_settings_button_set(int physical) { fakeSettingsButton = physical < 0 ? -1 : physical; }
+void runtime_gamepad_settings_button_set(int physical) { fakeSettingsButton = physical < CONTROLLER_SETTINGS_NONE ? CONTROLLER_SETTINGS_CHORD : physical; }
 static int fakeSettingsShortcut = 1;   /* off while a controller button is being bound */
 void runtime_gamepad_settings_enable(int on) { fakeSettingsShortcut = on; }
 static int fakeSettingsCapture;
@@ -116,6 +117,8 @@ uint64_t runtime_now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); 
 
 #define SIZE(w, h) ((uint64_t)(h) << 32 | (w))
 static void tick(void) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]]; }
+/* The panel builds itself anew on the main queue: on a busy Mac that takes more than one tick (2026-12-28). */
+static BOOL ticks_until(BOOL (^done)(void)) { for (int i = 0; i < 250 && !done(); i++) tick(); return done(); }
 /* Key 1 toggles the panel on the main queue; a run loop pass may end before it is served (right after a key binding was
    captured), so two. */
 static void press(unsigned key) { runtime_input_key_synthetic(key, 1); runtime_input_key_synthetic(key, 0); tick(); tick(); }
@@ -165,6 +168,37 @@ static BOOL titled(NSButton *b, NSString *text) {
     fprintf(stderr, "box shows %s, expected %s\n", b.title.UTF8String, text.UTF8String); return NO;
 }
 static BOOL switched(NSString *title) { [settingsPanel.timer fire]; return ((NSSwitch *)row(title).control).state == NSControlStateValueOn; }
+/* The phone controller has two seats in this game (phone_input.h MNG_PHONE_SEATS): a code for each, and the card says how
+   that seat's phone is doing. Its other rows are the same in every game: tests/phone_rows_probe.h. */
+void runtime_phone_pad_set(int seat, const uint8_t *sample) { (void)seat; (void)sample; }
+MNGPhoneMotion runtime_phone_motion(void) { return NULL; }
+uint8_t runtime_phone_rumble(void) { return 0; }
+static MNGPhoneCard *phone_card(void) {
+    for (TOTKSettingRow *r in settingsPanel.allRows) if ([r.control isKindOfClass:MNGPhoneCard.class]) return (MNGPhoneCard *)r.control;
+    return nil;
+}
+static void phone_seats_probe(void) {
+    ProbePhone *phone = [ProbePhone new];
+    g_phone = phone; settings_rebuild();
+    flip(@"Phone as a controller", YES);
+    phone_wait(^{ return (BOOL)(phone.url != nil && phone_card() != nil); });
+    NSMutableSet<NSString *> *codes = [NSMutableSet set];
+    for (int seat = 1; seat >= 0; seat--) {
+        pick(@"Phone plays as", seat ? @"2P" : @"1P");
+        NSString *link = [phone.server url:seat], *waiting = [NSString stringWithFormat:@"%dP · Waiting for phone", seat + 1];
+        phone_wait(^{ return (BOOL)([phone_card().shown isEqualToString:link] && [phone_card().status.stringValue isEqualToString:waiting]); });
+        assert([phone_read(phone_picture(phone_card())) isEqualToString:link]);
+        [codes addObject:link];
+        [phone connect:2 >> seat];   /* the other seat's phone */
+        tick(); tick(); assert([phone_card().status.stringValue isEqualToString:waiting]);
+        [phone connect:1 << seat];
+        phone_wait(^{ return [phone_card().status.stringValue isEqualToString:[NSString stringWithFormat:@"%dP · Connected · Close the settings to play", seat + 1]]; });
+        [phone connect:0];
+    }
+    assert(codes.count == 2);
+    flip(@"Phone as a controller", NO); tick(); tick();
+    assert(!phone.on && !phone.server.listener && !phone_card());
+}
 
 static void persistence_probe(const char *action) {
     settings_test_output_init();
@@ -212,9 +246,9 @@ int main(int argc, const char **argv) { @autoreleasepool {
     runtime_input_key_synthetic(18, 1); runtime_input_key_synthetic(18, 1); tick(); runtime_input_key_synthetic(18, 0); tick();
     assert(settingsOpen && fakeSettingsCapture && settingsPanel && !settingsPanel.hidden && settingsPanel.superview == window.contentView);
     assert(NSContainsRect(window.contentView.bounds, settingsPanel.frame));
-    /* Display 9 (+ Display, Session limit: the old window's rows), Input 11 (+ Controller A / B / X / Y, the 4 DSU rows),
+    /* Display 9 (+ Display, Session limit: the old window's rows), Input 12 (+ the phone controller, Controller A / B / X / Y, the 4 DSU rows),
        User 2, Effects 5 (the picture filters and edge smoothing, moved from Display on 2026-11-17) */
-    assert(settingsPanel.allRows.count == 27);
+    assert(settingsPanel.allRows.count == 28);
 
     /* FPS graph: a switch, off at start, kept in fps-graph.txt. */
     assert(!switched(@"FPS graph"));
@@ -335,7 +369,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     settingsPanel.versionLabel.stringValue = versionText; settingsPanel.versionLabel.frame = NSMakeRect(18, 9, 230, 16);
     [settingsPanel selectPage:SETTINGS_PAGE_INPUT];
     assert(!homeButton.hidden && settingsPanel.controllerTargets.lastObject == homeButton);   /* every page */
-    assert(settingsPanel.rows.count == 11 && !settingsPanel.pages[SETTINGS_PAGE_INPUT].hidden && settingsPanel.pages[SETTINGS_PAGE_DISPLAY].hidden);
+    assert(settingsPanel.rows.count == 12 && !settingsPanel.pages[SETTINGS_PAGE_INPUT].hidden && settingsPanel.pages[SETTINGS_PAGE_DISPLAY].hidden);
     /* Its tabs (2026-11-17, as the Zelda games): Display, Input, User, Effects, Key bindings, 着色器贡献, 性能排行榜 and
        截图分享 (no VR page). */
     assert(settings_pages() == 8 && settingsPanel.tabs.segmentCount == 8);
@@ -350,6 +384,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     pick(@"DSU controller slot", @"2"); assert(fakeDSU.slot == 2); pick(@"DSU controller slot", @"0");
     [settingsPanel.timer fire]; assert([row(@"DSU server").textLabel.stringValue isEqualToString:@"127.0.0.1:26760"] && [row(@"DSU status").textLabel.stringValue isEqualToString:@"DSU · Off"]);
     press(18); press(18); assert(settingsOpen && settingsPanel.page == SETTINGS_PAGE_INPUT);
+    phone_seats_probe(); assert(settingsOpen && settingsPanel.page == SETTINGS_PAGE_INPUT && settingsPanel.rows.count == 12);
 
     /* Mouse sensitivity: a slider from 1 to 100, at once; greyed out while TOTK_MOUSE_SENSITIVITY decides. */
     NSSlider *slider = (NSSlider *)row(@"Mouse sensitivity").control;
@@ -367,9 +402,14 @@ int main(int argc, const char **argv) { @autoreleasepool {
     assert([settingsPanel.versionLabel.stringValue isEqualToString:@"Ver. " TOTK_GAME_VERSION]);
     press(18); setenv("TOTK_SOURCE_COMMIT", "abc1234", 1); press(18); assert(settingsOpen);
     assert([settingsPanel.versionLabel.stringValue isEqualToString:@"Ver. " TOTK_GAME_VERSION " · build abc1234"]);
+    /* the code's number once the app records it (user 2026-12-29: "显示 代码的 version"), whole in its room */
+    press(18); setenv("TOTK_CODE_NUMBER", "3460", 1); press(18); assert(settingsOpen);
+    assert([settingsPanel.versionLabel.stringValue isEqualToString:@"Ver. " TOTK_GAME_VERSION " · code 3460"]);
+    assert(settingsPanel.versionLabel.intrinsicContentSize.width <= settingsPanel.versionLabel.frame.size.width);
+    unsetenv("TOTK_CODE_NUMBER");
     /* The overlay keeps its build line too (games/totk, user 2026-10-25; after PR #1210). */
     if (hudBox) { [(TOTKHudBox *)hudBox refresh]; assert([((TOTKHudBox *)hudBox).label.stringValue containsString:@"abc1234"]); }
-    [settingsPanel selectPage:SETTINGS_PAGE_INPUT];   /* the tallest page (11 rows) sets the panel's height */
+    [settingsPanel selectPage:SETTINGS_PAGE_INPUT];   /* the tallest page (12 rows) sets the panel's height */
     NSRect lastBand = [settingsPanel.rows.lastObject.control.superview convertRect:settingsPanel.rows.lastObject.control.superview.bounds toView:settingsPanel];
     NSRect version = settingsPanel.versionLabel.frame;
     assert(NSMinX(version) <= 20 && NSMinY(version) >= 6 && NSMaxY(version) <= NSMinY(lastBand) - 6 && NSMinY(lastBand) - NSMaxY(version) <= 14);
@@ -401,12 +441,13 @@ int main(int argc, const char **argv) { @autoreleasepool {
     [settingsPanel beginCapture:box(SETTINGS_BIND_PANEL, 2)]; assert(!fakeSettingsShortcut); [settingsPanel bindPad:16];
     assert(fakeSettingsShortcut && fakeSettingsButton == 16 && !settingsPanel.capturing && titled(box(SETTINGS_BIND_PANEL, 2), @"Touchpad"));
     [settingsPanel clearBinding:box(SETTINGS_BIND_PANEL, 2)]; assert(fakeSettingsButton == -1 && titled(box(SETTINGS_BIND_PANEL, 2), @"LS + RS"));
+    [settingsPanel clearBinding:box(SETTINGS_BIND_PANEL, 2)]; assert(fakeSettingsButton == CONTROLLER_SETTINGS_NONE && titled(box(SETTINGS_BIND_PANEL, 2), @"—"));
+    [settingsPanel clearBinding:box(SETTINGS_BIND_PANEL, 2)]; assert(fakeSettingsButton == CONTROLLER_SETTINGS_CHORD && titled(box(SETTINGS_BIND_PANEL, 2), @"LS + RS"));
     [settingsPanel beginCapture:box(SETTINGS_BIND_PANEL, 2)]; [settingsPanel bindPad:10]; assert(fakeSettingsButton == 10);
     [settingsPanel beginCapture:box(KEYMAP_PLUS, 2)]; [settingsPanel bindPad:10]; assert(fakeSettingsButton == -1);
     [settingsPanel beginCapture:box(SETTINGS_BIND_PANEL, 2)]; [settingsPanel bindPad:16]; [settingsPanel resetController:nil]; assert(fakeSettingsButton == -1);
-    /* The screenshot row (shared with games/totk, user 2026-11-11): P, and on a controller the touchpad held 3 s; another
-       button can take the hold, a right-click clears it, the controller reset gives the touchpad back. */
-    assert(titled(box(KEYMAP_SCREENSHOT, 0), @"P") && titled(box(KEYMAP_SCREENSHOT, 1), @"—") && titled(box(KEYMAP_SCREENSHOT, 2), @"Touchpad held 3 s"));
+    /* The screenshot row (shared with games/totk): P, and on a controller the touchpad held 3 s. */
+    assert(titled(box(KEYMAP_SCREENSHOT, 0), @"P") && titled(box(KEYMAP_SCREENSHOT, 1), @"—") && titled(box(KEYMAP_SCREENSHOT, 2), @"Touchpad (hold 3 s)"));
     [settingsPanel beginCapture:box(KEYMAP_SCREENSHOT, 2)]; [settingsPanel bindPad:11]; assert(fakeShotButton == 11);
     [settingsPanel clearBinding:box(KEYMAP_SCREENSHOT, 2)]; assert(fakeShotButton == -1 && titled(box(KEYMAP_SCREENSHOT, 2), @"—"));
     [settingsPanel resetController:nil]; assert(fakeShotButton == CONTROLLER_SCREENSHOT_DEFAULT);
@@ -499,12 +540,12 @@ int main(int argc, const char **argv) { @autoreleasepool {
     TOTKControllerDiagram *pd = settingsPanel.padDiagram; NSRect north = [pd rectOfPhysical:3];
     assert([pd physicalAt:NSMakePoint(NSMidX(north), NSMidY(north)) rect:NULL] == 3 && [pd order].count == 16 && [pd order][0].intValue == 8);
     actions = [settingsPanel menuForInput:3 pad:YES]; int choices = 0; ticked = nil;
-    for (NSMenuItem *i in actions.itemArray) if (i.action) { choices++; assert(i.tag < KEYMAP_SWITCH_BUTTONS || i.tag == SETTINGS_BIND_PANEL || i.tag == KEYMAP_SCREENSHOT); if (i.state == NSControlStateValueOn) ticked = i; }
-    assert(choices == 19 && ticked.tag == KEYMAP_X);   /* 16 buttons, the settings panel, the screenshot hold and none: no stick directions */
-    for (NSMenuItem *i in actions.itemArray) if (i.tag == SETTINGS_BIND_PANEL) [settingsPanel menuPicked:i];
-    assert(fakeSettingsButton == 3); [settingsPanel assignPad:3 action:KEYMAP_X]; assert(fakeSettingsButton == -1 && fakeMap[3] == 1u << KEYMAP_X);
+    for (NSMenuItem *i in actions.itemArray) if (i.action) { choices++; assert(i.tag < KEYMAP_SWITCH_BUTTONS); if (i.state == NSControlStateValueOn) ticked = i; }
+    assert(choices == 17 && ticked.tag == KEYMAP_X);   /* 16 game buttons and none: no stick directions, settings panel or screenshot */
+    [settingsPanel.padPanelPop selectItemWithTag:3]; [settingsPanel padPanelChanged:settingsPanel.padPanelPop];
+    assert(fakeSettingsButton == 3); [settingsPanel assignPad:3 action:KEYMAP_X]; assert(fakeSettingsButton == CONTROLLER_SETTINGS_CHORD && fakeMap[3] == 1u << KEYMAP_X);
     [settingsPanel assignPad:3 action:KEYMAP_ZR]; assert(fakeMap[3] == 1u << KEYMAP_ZR && fakeMap[9] == 1u << KEYMAP_ZR && [diagram_missing(1) isEqualToString:@"No button: Throw cap"]);
-    assert(settingsPanel.controllerTargets.count == 20 && settingsPanel.controllerTargets.lastObject == settingsPanel.homeButton && pd.selected == -1);
+    assert(settingsPanel.controllerTargets.count == 22 && settingsPanel.controllerTargets.lastObject == settingsPanel.homeButton && pd.selected == -1);
     [settingsPanel controllerPad:(RuntimeGamepadState){.connected = 1} time:200 active:YES];
     [settingsPanel controllerPad:(RuntimeGamepadState){.connected = 1, .buttons = 1u << 15} time:200.1 active:YES];   /* shows where it is */
     assert(settingsPanel.controllerIndex == 0 && settingsPanel.deviceTabs.layer.borderWidth == 2 && pd.selected == -1);
@@ -516,8 +557,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
     assert(fakeMap[8] == 1u << KEYMAP_ZR);   /* right: the next action, after lock on the bow */
     settings_pointer_used(); assert(pd.selected == -1);
     [settingsPanel.resetButtons[1] performClick:nil]; assert(!memcmp(fakeMap, defaultMap, sizeof defaultMap) && diagram_missing(1) == nil);
-    [settingsPanel.listToggle performClick:nil]; tick(); assert(g_settings_bindings_list && !settingsPanel.drawings && settingsPanel.page == SETTINGS_PAGE_BINDINGS);
-    [settingsPanel.listToggle performClick:nil]; tick(); assert(!g_settings_bindings_list && settingsPanel.drawings);
+    [settingsPanel.listToggle performClick:nil]; assert(ticks_until(^BOOL { return g_settings_bindings_list && !settingsPanel.drawings && settingsPanel.page == SETTINGS_PAGE_BINDINGS; }));
+    [settingsPanel.listToggle performClick:nil]; assert(ticks_until(^BOOL { return !g_settings_bindings_list && settingsPanel.drawings; }));
     [settingsPanel selectPage:SETTINGS_PAGE_INPUT]; tick(); assert(!settingsPanel.drawings && settingsPanel.frame.size.width == SETTINGS_W);
     press(18); [window setContentSize:NSMakeSize(900, 600)]; g_settings_page = SETTINGS_PAGE_BINDINGS; press(18);
     assert(settingsOpen && !settingsPanel.drawings && settingsPanel.frame.size.width == SETTINGS_W && !settingsPanel.listToggle.enabled);   /* too small: the list */

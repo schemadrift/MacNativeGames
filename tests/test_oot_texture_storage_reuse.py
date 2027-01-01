@@ -16,8 +16,12 @@ class StorageReuse(unittest.TestCase):
     def test_only_finished_same_sized_renderings_are_written_back(self):
         source = (GFX / 'nvn_mtl.m').read_text(errors='replace')
         body = re.search(r'void mtl_wb_storage_reused\(.*?\n\}', source, re.S).group(0)
-        for needed in ('n > WB_SNAP_MAX', 'e->t.L.size != n', 'e->fence > done', 'wb_write_list(list, nl, 0)'):
+        for needed in ('n > WB_SNAP_MAX', 'e->t.L.size != n', 'e->fence > done'):
             self.assertIn(needed, body)
+        self.assertRegex(body, r'wb_(?:write_list\(list, nl, 0\)|run_list_fly\(list, nl, 0, &fly\))')
+        if 'wb_run_list_fly(' in body:
+            helper = re.search(r'static void wb_run_list_fly\(.*?\n\}', source, re.S).group(0)
+            self.assertIn('wb_write_list(', helper)
 
     def test_a_finalized_texture_made_again_takes_its_pending_rendering(self):
         # 2026-12-03 (user-tile-1: ser=605922 rendered at f20253, finalized, made again at f74683 from pool bytes the render
@@ -34,6 +38,22 @@ class StorageReuse(unittest.TestCase):
                 adopt = source.index('wb_pending_render(t, ')
                 self.assertLess(adopt, first, 'the pending rendering is looked for before the upload from the pool bytes')
                 self.assertIn('pk->owned = 1', source[adopt:first])
+
+    def test_quiet_snapshotted_renderings_write_back_after_fence_completion(self):
+        # Ocarina of Time terrain defragmentation moves GPU-rendered 260x260 RG8 9-level normal maps (214,528 bytes)
+        # with CPU memcpy without invalidating the pool. Writing back completed targets up to WB_SNAP_MAX once they
+        # stay quiet for WB_FENCE_QUIET_FRAMES populates guest memory before defragmentation without reading back
+        # per-frame transient targets.
+        source = (GFX / 'nvn_mtl.m').read_text(errors='replace')
+        body = re.search(r'void mtl_wb_fence_done\(.*?\n\}', source, re.S).group(0)
+        for needed in ('e->fence > done', 'WB_FENCE_SMALL_MAX', 'WB_SNAP_MAX', 'WB_FENCE_QUIET_FRAMES'):
+            self.assertIn(needed, body)
+        self.assertRegex(body, r'wb_(?:write_list\(list, nl, 0\)|run_list_fly\(list, nl, 0, &fly\))')
+        if 'wb_run_list_fly(' in body:
+            helper = re.search(r'static void wb_run_list_fly\(.*?\n\}', source, re.S).group(0)
+            self.assertIn('wb_write_list(', helper)
+        note = re.search(r'static void wb_note\(.*?\n\}', source, re.S).group(0)
+        self.assertIn('e->frame = frame', note)
 
 
 if __name__ == '__main__':

@@ -33,7 +33,7 @@ The game talks to Horizon (the Switch OS) through system calls and IPC. The host
 and synchronization, memory, the file system (the RomFS straight from the extracted image; saves in your profile
 folder), time, settings, the account, input (keyboard and game controllers, with rumble and motion), audio (the
 audio renderer with its effects, mixed and played through Core Audio), the software keyboard (the Mac keyboard), and
-the movie decoder (VP9 through libvpx). A small number of fixed patches change the game itself, each checked against
+the movie decoder (VP8 and VP9 through libvpx). A small number of fixed patches change the game itself, each checked against
 the original instructions first: frame timing by real time, the 60 FPS present interval, the output resolution.
 
 Guest memory must lie below 2^39 (the SDK encodes IPC buffer addresses in 39 bits). On macOS 26 the host reserves the
@@ -46,6 +46,9 @@ fits; the game uses less than 3 GiB of it. The `guest layout` log line shows the
 The pool the game is told it owns is `app_pool()` in `runtime/services.c`: one retail figure for every version, 3,285 MiB (`0xcd500000`), plus the page-rounded amount that the
 `TOTK_OUTPUT_RES` / `TOTK_RENDER_RES` HeapDef overlay hands to the texture heaps. `TOTK_APP_POOL` replaces that whole sum rather than adding to it, so a value chosen for a big resolution overlay has to carry its
 own margin; `GetInfo` 6 and 21 report whatever the two give.
+
+With mods on, the pool and the game's resource memory both grow by 1,024 MiB (1.4.3 on the Mac, `runtime/resource_memory.h`). The game has 1,076 MiB for loaded models, collision and actor packs, a constant in
+its code, and starts a blood moon when less than 10 MiB of it is free: a mod that adds much to one place brought the blood moon back every two minutes. `TOTK_RESOURCE_EXTRA_MB` sets another amount (0: the game's own, at most 3008); the default is `RESOURCE_MEMORY_MODS_MB` in that file. The game fills the memory with resources it has already shown, so a bigger number costs that much real memory in a long session.
 
 The game does not use the pool directly: during startup it asks for a main heap of the pool minus about 1,170-1,200 MiB of images and system margin, and that heap is what the game sizes itself
 by. Three points measured on 1.2.1 with the 2560x1440 overlay: pool 3,373 MiB gives the usual 2,204 MiB heap (`0x89c00000`), 5,120 MiB gives 3,924 MiB (`0xf5400000`), 5,248 MiB gives
@@ -149,7 +152,7 @@ is also `read()` is refused. The original game's 1.2.1 report found the squares 
 
 1. Detect XCI (HFS0 secure partition) or NSP (PFS0) by its header. Read the base Program NCA in place, extract ExeFS,
    then rewrite and check the three modules against the verified 1.0.0 hashes. NSP common tickets supply encrypted
-   title keys in memory; `prod.keys` supplies the matching titlekek. Rights-free NCAs use their key area, as before.
+   title keys in memory; keys file supplies the matching titlekek. Rights-free NCAs use their key area, as before.
    The importer follows nxnative's container/common-ticket approach without its iOS packaging or .NET dependency.
 2. The RomFS (17 GB) decrypted and verified through all six IVFC levels. The shared fonts come from the XCI's
    system update partition, `--firmware` (an unpacked firmware NCA directory), or `--shared-fonts` (six extracted
@@ -180,7 +183,7 @@ outside the app, so playing does not change the signed resources. A full verific
 image's file identity and modification metadata match; `TOTK_ROMFS_VERIFY=full` forces a fresh SHA-256 check.
 
 The output is macOS-only: Apple silicon, macOS 26 or later, and an AppKit launcher. There is no iPhone/iOS build option.
-The separate cumulative 1.2.1 and 1.4.3 updates are accepted with `--update` (NSP or NSZ). NSZ updates are decompressed and their NCA hashes verified locally. Other versions, DLC, combined packages, personalized tickets and compressed base games (NSZ/XCZ) remain unsupported.
+The separate cumulative 1.2.1 and 1.4.3 updates are accepted with `--update` (NSP or NSZ), or inside the game file (a card image of the base game and its update): each reader takes its own Program NCA, the update's being the one with a BKTR section. NSZ updates are decompressed and their NCA hashes verified locally. Other versions, DLC, personalized tickets and compressed base games (NSZ/XCZ) remain unsupported.
 Changing an input path, size, or modification time invalidates the extraction manifest, including its NCA offsets;
 verified version-specific output can still be reused after the new input's code passes the hash checks.
 

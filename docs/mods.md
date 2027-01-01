@@ -34,6 +34,21 @@ python3.14 scripts/make_button_icons.py "$HOME/Library/Application Support/MacNa
 
 The choice is made once per start: connecting a controller later keeps the keyboard icons until the next start.
 
+#### DualSense: icons and the Basic Controls picture (1.4.3)
+
+For a PlayStation controller the cleanest result today combines two mods, added in MNG Launcher's Mods page in this order:
+
+1. [Simple PS5 UI – DualSense Prompts](https://github.com/eriiksa/totk-recomp-dualsense-ui) (made for TotK Recomp, 1.4.3):
+   the button guide in play, the action guide's petals and the controller in Pause > Basic Controls drawn as a DualSense.
+   Its UI archive carries the same capture-animation edit as this build's (scripts/make_romfs_patches.py), byte for byte;
+   make_mod_manifest.py takes it as it is.
+2. The font archives and size table from `make_button_icons.py --style playstation` (the Launcher's own button-icons mod):
+   the icons in text and menus as Cross, Circle, Triangle, Square, L1/R1/L2/R2, Options and Create. The style also draws the
+   letters A B X Y of the icon font as bare symbols: the DualSense mod prints the petals with that font, and the shipping
+   font has no B, X or Y (they showed as '?').
+
+Then set Settings (key 1) > Input > Button prompts to Off, so the live prompts do not draw over the mods' icons.
+
 ### What `manifest.tsv` is
 
 Only the files listed in `manifest.tsv` are served. Each line has four tab-separated fields:
@@ -53,8 +68,10 @@ A folder without `manifest.tsv` means "no mod". Files copied into the folder but
 used. In detail:
 
 - A **new path** that is not listed is treated as absent: the game cannot see the file.
-- A **replacement whose size or hash changed** without regenerating the manifest stops the start with
-  `RomFS overlay file missing or wrong size` or `RomFS overlay integrity mismatch`.
+- A **replacement whose size or hash changed** (or that is gone) without regenerating the manifest stops the start with
+  `RomFS overlay file missing or wrong size: <file> ...` or `RomFS overlay integrity mismatch: <file> ...`. macOS shows a
+  notice with that reason and what to do: click **Apply mods** again on the game's Mods page in MNG Launcher, make the
+  manifest again, or move the folder away to play without mods.
 - A path that exists in the game but is not listed is read from the game, so the copied file has no
   effect.
 
@@ -107,6 +124,11 @@ copying, or the removed files stay active. Generate the manifest again after eve
 <a id="code"></a>
 ### Code patches (build time)
 
+The default behavior below changes only if you opt in to [native code plugins](subsdk-runtime.md)
+with `--subsdk-runtime` on macOS for the Switch 1 edition of Tears of the Kingdom 1.4.3.
+Only use trusted plugins. They execute native code during the build and at startup.
+Their gameplay callbacks have the same privileges as the game. Rebuild after ExeFS changes.
+
 `--mod <mod folder>` merges a mod's main-module code patches into the app while it is built. The app has no module
 loader: at start it maps the three code modules it was built from (main, sdk and subsdk0), rewritten for Apple
 silicon and bound by SHA-256. The patches are applied to the verified retail main of the version being built before
@@ -114,7 +136,7 @@ that rewrite, so the app still matches the hash it is bound to; RomFS (data) mod
 loaded at start.
 
 ```bash
-python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/prod.keys" --mod "/path/to/Mod"
+python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/my-keys" --mod "/path/to/Mod"
 ```
 
 Several mods with code patches are combined in a mod manager first: TKMM's merged output is one folder with one
@@ -128,6 +150,14 @@ enough: without `exefs/` there is no code to merge, and without `romfs/` the ver
 carries on, its code half is in the app, and its data half takes effect once the folder is installed
 (`--install-mod-romfs`, or by hand). With `--update` the patch is merged into the updated module, which is the one
 the app runs.
+
+**Nintendo Switch 2 Edition.** `--mod` works the same way with the Edition's `.nup` or dump folder (it holds the
+update, so no `--update`), and MNG Launcher's full build merges the code switched on on the Mods page. Its main is
+another program than the Switch 1 game's: the `@nsobid-` line must name the Edition's main
+(`6FC84352F8FF29908D3E708F11BE183A9593C8E6`), so a patch made for the Switch 1 game's 1.4.3 is refused. A patch on a
+word the app's own patches check or write (`games/totk/scripts/tk2_runtime_sites.txt`, which
+`tests/test_tk2_patches.py` keeps equal to the runtime) or on a site the rewriter changes stops the build.
+`--install-mod-romfs` is refused here: put the data half on the Mods page.
 
 ### Code patches at launch (`TOTK_PCHTXT`, Mac)
 
@@ -177,7 +207,7 @@ Breath of the Wild's is `BotW/mods/botw160` or `botw190`, see [below](#breath-of
 build replaces it with the mod's `romfs/` and writes its `manifest.tsv`:
 
 ```bash
-python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/prod.keys" \
+python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/my-keys" \
   --mod "/path/to/Mod" --install-mod-romfs
 ```
 
@@ -190,7 +220,7 @@ Then, at the very end, the build:
   need it). A mod whose files the game would all take from the app instead replaces nothing, and then the
   folder is left alone: see below;
 - writes `manifest.tsv` with `scripts/make_mod_manifest.py` against the app just built, so a path the app
-  replaces itself is left out (the heap table included: the 2K overlay carries the mod's heap sizes; the UI
+  replaces itself is left out (the heap table goes to the folder's `.heap`, see below; the UI
   archive is merged instead, which leaves the mod's own copy next to it as `<name>.mod-original` - the game
   ignores it), and a misspelt path stops the build at its last step - the app is already written by then - with
   the reason instead of stopping the game later.
@@ -210,7 +240,7 @@ manifest. The build warns when it starts and again right before the copy:
 ...
 .../mods/v143: replaced by The Second Quest 1.4.3/romfs and its manifest.tsv (--install-mod-romfs); what it held before is kept in .../mods/v143.backup-20261021-213000
 4/4 app: .../mods/v143 holds 5250 files from The Second Quest 1.4.3/romfs now (what it held before: .../mods/v143.backup-20261021-213000; delete that folder once you no longer need it)
-   left out (the app replaces it, and the 2K overlay already carries these heap sizes): System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs
+   the mod's heap table System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs goes to .heap/: the game loads it in place of the app's, as it is when no output overlay applies, and grown as the app grows it for each of the app's 13 output sizes
    .../mods/v143/manifest.tsv: 5229 files (4200 replaced, 1029 added)
 ```
 
@@ -297,6 +327,11 @@ python3.14 games/totk/scripts/install_texture_pack.py "/path/to/pack/RomFS" \
 printf '%s\n' '/path/to/installed-textures' > "$HOME/Library/Application Support/MacNativeGames/TOTK/texture-pack-path.txt"
 ```
 
+For the Nintendo Switch 2 Edition (`Tears of the Kingdom NS2.app`), pass `--version tk2` (a Switch 1 HD pack folder or
+`.zip` works; its `Product.Nin_NX_NVN.HeapDef` increments and `TexToGo/*.txtg` textures are fitted to the Switch 2
+Edition's `Product.Nin_Ounce_NVN2.HeapDef` and `ResourceSizeTable.Product.143.Nin_Ounce_NVN2`), and write the path to
+`~/Library/Application Support/MacNativeGames/TOTK2/texture-pack-path.txt`.
+
 The pack is **off by default** and has no in-game settings entry. A legacy `texture-pack.txt` is ignored.
 To enable it explicitly for one launch:
 
@@ -304,11 +339,20 @@ To enable it explicitly for one launch:
 open --env TOTK_TEXTURE_PACK=1 "/path/to/Tears of the Kingdom.app"
 ```
 
-The enabled pack loads its checked texture overlay and selects the 8 GB memory layout. An ordinary launch keeps stock
+The enabled pack loads its checked texture overlay and selects the 8 GB memory layout (the Switch 2 Edition already
+uses its 10 GiB pool). An ordinary launch keeps stock
 textures, size tables and memory layout. The installer fits the size tables to the app's game version and preserves
 all installed canvas-heap increments. Reinstall to a new output folder after changing the pack, game version or canvas
-modes, then update the saved path. `TOTK_TEXTURE_PACK_DIR` overrides the path. A conflicting `TOTK_DRAM_8GB=0`, missing
-files or another mod replacing the same size table stops startup with a log message. This feature is for Mac TOTK.
+modes, then update the saved path. `TOTK_TEXTURE_PACK_DIR` overrides the path. A conflicting `TOTK_DRAM_8GB=0` (Switch 1) or missing
+files stop the start, and a notice on the screen says why. This feature is for Mac TOTK (Switch 1 and Switch 2 Edition).
+
+The pack works together with the mods in `mods/v143`. The game reads one resource size table, so when the mods bring one
+too, applying them (the Mods page's Apply mods, or `make_mod_manifest.py`) merges it with the pack's, each record at its
+larger size, into the folder's `.texture-pack`; the game reads that one while the pack is on, and the mods' own table while
+it is off. **Apply the mods again after installing another pack**: tables that were not merged with each other stop the
+start with a notice that says so. A texture that both replace is the mod's. Heap sizes are merged the same way: the pack
+always brings a heap table (`System/HeapSize/...HeapDef...`), and mods that need heap sizes of their own get the larger of
+the two for every heap.
 
 For the older workflow that merges texture files into the player's other mods:
 
@@ -421,19 +465,20 @@ looked in.
 - The game's language follows the Mac's first preferred language. A translation replaces the files of one language
   (for English, `LocalizedData/USen/...` and `LocalizedData/EUen/...`) and shows when the game runs in that language.
 
-### Sharp UI texture pack (Breath of the Wild 1.9.0 and 1.6.0, Tears of the Kingdom 1.4.3)
+### Sharp UI texture pack (Breath of the Wild 1.9.0 and 1.6.0, Tears of the Kingdom 1.4.3 and Switch 2 Edition)
 
 The games draw their UI from small textures (48x48 and 72x72 button and icon masks, colour icons) that the 3456x1944 picture
-magnifies about 2x, so their edges look soft. The Mac app of a Switch 1 game can draw larger copies instead: it looks for
+magnifies about 2x, so their edges look soft. The Mac app of a Switch 1 game or Tears of the Kingdom NS2 can draw larger copies instead: it looks for
 `<key>.png` in the pack folder when a texture is uploaded, and uses a picture whose size is a whole multiple (up to 8x, the
 same on both axes) of the texture. The app falls back to the game's own texture for every texture that has no picture. The UI
 shaders use normalised coordinates, so a larger picture draws at the same place and size. Key lists exist for Breath of the
-Wild (1.9.0 and 1.6.0 have the same keys, so one pack serves both) and for Tears of the Kingdom 1.4.3. Nothing of the game is
+Wild (1.9.0 and 1.6.0 have the same keys, so one pack serves both), Tears of the Kingdom 1.4.3 and Tears of the Kingdom NS2
+(which uses the 1.4.3 texture layout and key list). Nothing of the game is
 in the project: the pictures come from your own game.
 
 | Variable | Meaning |
 |---|---|
-| `MNG_UI_PACK_DIR` | The pack folder. Default `~/Library/Application Support/MacNativeGames/<game>/ui-pack`, where `<game>` is `BotW` or `TOTK`. |
+| `MNG_UI_PACK_DIR` | The pack folder. Default `~/Library/Application Support/MacNativeGames/<game>/ui-pack`, where `<game>` is `BotW`, `TOTK` or `TOTK2`. |
 | `MNG_UI_PACK=0` | Turns the pack off. |
 | `MNG_UI_PACK_HARVEST=<dir>` | Harvest mode: writes each UI texture the game draws into `<dir>` as `<key>.png`, with a line in `harvest.tsv`. A texture already there is not written again, so the folder grows over runs. |
 | `MNG_UI_PACK_HARVEST_FS` | The fragment shaders to harvest, as key prefixes separated by commas, or `*` for every fragment shader. Default for Breath of the Wild `87d90016,e6a88e12,e1f8208d` (the picture shaders and the temperature gauge), for other games `*`. |
@@ -460,9 +505,10 @@ premultiplied, sRGB colour left encoded) for colour.
      --screen-height 1944
    ```
 
-   For Tears of the Kingdom 1.4.3, use `--game totk-1.4.3` and the `TOTK` folders.
+   For Tears of the Kingdom 1.4.3, use `--game totk-1.4.3` and the `TOTK` folders. For Tears of the Kingdom NS2, use
+   `--game tk2` and the `TOTK2` folders.
 
-3. Start the game as usual. The log (`~/Library/Logs/MacNativeGames/botw.log` or `totk.log`) shows `[ui-pack]` lines with
+3. Start the game as usual. The log (`~/Library/Logs/MacNativeGames/botw.log`, `totk.log` or `totk2.log`) shows `[ui-pack]` lines with
    the number of pictures in use.
 
 **How the pictures are made.** The tool builds only the textures of the game's key list (`games/botw/assets/ui_pack_keys.tsv`,
@@ -511,16 +557,21 @@ your Mac and never go into the repository or a pull request.
     tool writes the merged archive in the mod folder, keeps the mod's own copy next to it as
     `<name>.mod-original`, and the merged file replaces the build's overlay (#73). It refuses when the mod changed the
     members the build patches (the capture animations) rather than silently dropping one side;
-  - the **heap table** is folded in by the build: with `--mod` the 2K overlay is built on top of the mod's table;
+  - the **heap table** goes to the mod folder's `.heap`: the mod's table, and one grown for each of the app's output sizes,
+    which the game reads in place of the app's. `--mod` is not needed for it. Apply the mods again after another build of the
+    app: a table made for the old one stops the start with a notice that says so;
   - any other one (the game-over flow) is left to the app, with a line saying which file it left out.
-- `make_mod_manifest.py` handles all of them itself: the UI archive is merged as above, and any other mod file whose
-  path the app replaces is left out of the manifest (with a line saying so), because both overlays cannot be loaded. For
-  the heap table the line says whether the app's 2K overlay carries the mod's sizes (`already carries these heap sizes`,
-  which the build arranges with `--mod`) or says to build with `--mod`.
+- **Fonts** (`Font/Font*.bfarc.zs`) can need more memory than the game keeps for its interface: with the English fonts it
+  has 16 KB left, and a font archive with one more font in it, or fonts with more kerning, ended the game about a second after
+  its start. The manifest tool counts what the mod's fonts need and, when it is more than the game's own, writes a `.heap`
+  with a bigger `UI` heap. Fonts it cannot read are said; the mod is still written.
+- `make_mod_manifest.py` handles all of them itself: the UI archive is merged as above, heap sizes go to `.heap`, and any
+  other mod file whose path the app replaces is left out of the manifest (with a line saying so), because both overlays
+  cannot be loaded.
 - A mod manager (TKMM, or Ryujinx's `mods/contents/<title id>/<name>`) provides `exefs/` and `romfs/` in one folder:
   `--mod` takes that folder - its `exefs` patches are merged, and a manager's merged `.ips` may hold several mods'
   records in one file - and `--install-mod-romfs` has the build replace the version folder with its `romfs/` and
-  write the manifest itself (no `--exclude` needed: the manager's heap table and the app's 2K overlay are reconciled).
+  write the manifest itself (no `--exclude` needed: the manager's heap table goes to `.heap`).
   Re-merge in the manager and build again after every change: the game checks every file's hash
   at start. This is also how several mods with code patches are
   combined: merge them in the manager first, then build with `--mod <the manager's output folder>
@@ -537,8 +588,9 @@ your Mac and never go into the repository or a pull request.
 
 ### When the start stops
 
-The game closes the window and writes one line to `~/Library/Logs/MacNativeGames/totk.log` instead of starting with data
-it cannot trust. The line above it names the file. The log is off by default: turn it on with
+The game closes the window instead of starting with data it cannot trust. macOS shows a notice with the reason and what to
+do about it, and `~/Library/Logs/MacNativeGames/exits.log` gets the same reason as one line. The whole log,
+`~/Library/Logs/MacNativeGames/totk.log`, is off by default: turn it on with
 `defaults write org.macnativegames.totk TOTK_DEBUG_LOG -bool YES` (`org.macnativegames.botw` for Breath of the Wild) and start
 the game again. The `grep` checks on this page need it too.
 
@@ -578,6 +630,11 @@ These come from how a pack was built, not from its content, and none of them pri
   tables being merged - each value copied byte for byte, the record array kept sorted by key, since the game
   binary-searches it - and check the frame header of the compressed result before installing it. `grow_restbl` in
   `games/totk/scripts/make_button_icons.py` is one writer of that format.
+- **Two mods that both ship the size table (Tears of the Kingdom).** The Mods page's Apply does not let the lower one's
+  table replace the other's: it writes one table, the game's own with each record at the largest size any enabled mod
+  gives it, in the game's layout (`tools/builder/restbl_merge.py`, issue #2510). Such a table is not listed as a
+  conflict. A single mod's table is merged the same way when it gives any file less than the game's own table does
+  (one made for another game version, for example): the game would run out of memory reading that file.
 
 <a id="chinese"></a>
 ## 中文
@@ -610,6 +667,19 @@ python3.14 scripts/make_button_icons.py "$HOME/Library/Application Support/MacNa
 
 每次启动只选一次：游戏中途再接上手柄，键盘图标会保留到下次启动。
 
+#### DualSense：按键图标和“基本操作”里的手柄图（1.4.3）
+
+PlayStation 手柄目前效果最好的是两个 mod 一起用，在 MNG Launcher 的 Mods 页按这个顺序添加：
+
+1. [Simple PS5 UI – DualSense Prompts](https://github.com/eriiksa/totk-recomp-dualsense-ui)（为 TotK Recomp 做的，1.4.3）：
+   游戏中的按键指引、动作指引的花瓣，以及 暂停 > 基本操作 里的手柄画成 DualSense。它的 UI 存档里已经带着和本构建
+   （scripts/make_romfs_patches.py）逐字节相同的截图动画修改，make_mod_manifest.py 原样接受。
+2. `make_button_icons.py --style playstation`（Launcher 自带的按键图标 mod）的字体存档和尺寸表：文字和菜单里的图标画成
+   叉、圆、三角、方块、L1/R1/L2/R2、Options 和 Create。这个样式还把图标字体里的字母 A B X Y 画成单独的符号：DualSense mod
+   用这个字体写花瓣，而原版字体没有 B、X、Y（之前显示成“?”）。
+
+然后把 设置（按键 1）> Input > Button prompts 设为 Off，免得实时提示画在 mod 的图标上面。
+
 ### manifest.tsv 是什么
 
 只有列在 `manifest.tsv` 里的文件才会被提供给游戏。每一行是四个用制表符分开的字段：
@@ -627,8 +697,9 @@ Mac 版王国之泪和旷野之息在一次完整核对之后为 mod 目录留�
 没有 `manifest.tsv` 就等于没有 mod。只把文件复制进目录但不写进清单，游戏不会使用：
 
 - 清单里没有的**新路径**会被当成不存在，游戏完全看不到这个文件。
-- 覆盖已有文件但大小或哈希变了、又没有重新生成清单，启动会直接报
-  `RomFS overlay file missing or wrong size` 或 `RomFS overlay integrity mismatch`。
+- 覆盖已有文件但大小或哈希变了（或者文件不见了）、又没有重新生成清单，启动会停下，报
+  `RomFS overlay file missing or wrong size: <文件> …` 或 `RomFS overlay integrity mismatch: <文件> …`。macOS 会弹出提示，
+  写明原因和做法：在 MNG Launcher 这个游戏的模组页再点一次**应用模组**，或者重新生成清单；不用模组就把文件夹移走。
 - 原版有这个路径、但清单里没列，游戏会读取原版文件，复制进去的文件看起来“没有效果”。
 
 ### 安装步骤
@@ -681,8 +752,12 @@ Mac 版王国之泪和旷野之息在一次完整核对之后为 mod 目录留�
 `--mod <模组文件夹>` 在构建 App 时把模组主模块的代码补丁（IPS、IPS32，或文本格式 `.pchtxt`）合并进去。
 
 ```bash
-python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/prod.keys" --mod "/path/to/Mod"
+python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/my-keys" --mod "/path/to/Mod"
 ```
+
+以下说明采用默认设置。仅在 macOS 上构建 Switch 1 版《王国之泪》1.4.3 时，可通过
+`--subsdk-runtime` 启用[原生代码插件](subsdk-runtime.md)。仅使用可信插件。
+构建和启动时会运行原生代码，游戏内回调与游戏拥有相同权限。更改 ExeFS 后需要重新构建。
 
 App 没有模块加载器：启动时它映射的是构建时的那三个代码模块（main、sdk、subsdk0），已经改写为 Apple 芯片版本
 并按 SHA-256 绑定。`--mod` 在改写之前把补丁应用到当前版本核对过的原版 main 上，所以构建出的 App 仍与它绑定的
@@ -732,7 +807,7 @@ open --env TOTK_PCHTXT="/path/to/mods.pchtxt" "/path/to/Tears of the Kingdom.app
 `manifest.tsv`：
 
 ```bash
-python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/prod.keys" \
+python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/my-keys" \
   --mod "/path/to/Mod" --install-mod-romfs
 ```
 
@@ -743,7 +818,7 @@ python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/prod.ke
   文件）不会删除，而是挪到旁边的 `<version>.backup-<日期>-<时间>`（游戏不读这个目录，不需要了自己删掉）。如果
   这个 mod 的文件最终一个都不会被游戏加载，那就什么都没替换，目录保持不动，见下文；
 - 用 `scripts/make_mod_manifest.py` 对着刚构建好的 App 生成 `manifest.tsv`，所以 App 自己替换的路径会被排除
-  （包括堆表：2K 覆盖文件已经带着 mod 的堆大小；UI 归档则是合并，模组原文件会以 `<name>.mod-original` 留在旁边，
+  （堆表写进模组文件夹的 `.heap`，见下文；UI 归档则是合并，模组原文件会以 `<name>.mod-original` 留在旁边，
   游戏不会读它）；路径大小写写错的会终止构建并给出原因，而不是等到启动时才停止。
 
 版本目录在完整副本就绪之前不会被动：构建先把 mod 的 `romfs/` 复制到它旁边的一个目录里、在那里写好清单，确认完整
@@ -759,7 +834,7 @@ App 自己会替换的文件），它其实什么都没替换——这时构建�
 ...
 .../mods/v143: replaced by The Second Quest 1.4.3/romfs and its manifest.tsv (--install-mod-romfs); what it held before is kept in .../mods/v143.backup-20261021-213000
 4/4 app: .../mods/v143 holds 5250 files from The Second Quest 1.4.3/romfs now (what it held before: .../mods/v143.backup-20261021-213000; delete that folder once you no longer need it)
-   left out (the app replaces it, and the 2K overlay already carries these heap sizes): System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs
+   the mod's heap table System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs goes to .heap/: the game loads it in place of the app's, as it is when no output overlay applies, and grown as the app grows it for each of the app's 13 output sizes
    .../mods/v143/manifest.tsv: 5229 files (4200 replaced, 1029 added)
 ```
 
@@ -828,6 +903,11 @@ python3.14 games/totk/scripts/install_texture_pack.py "/材质包路径/RomFS" \
 printf '%s\n' '/外置盘/已安装材质' > "$HOME/Library/Application Support/MacNativeGames/TOTK/texture-pack-path.txt"
 ```
 
+Nintendo Switch 2 Edition（`Tears of the Kingdom NS2.app`）传 `--version tk2`（支持解压后的目录或 `.zip` 压缩包，
+会自动将 Switch 1 材质包的堆增量与贴图适配到 NS2 版的 `Product.Nin_Ounce_NVN2.HeapDef` 与
+`ResourceSizeTable.Product.143.Nin_Ounce_NVN2`），并把路径写到
+`~/Library/Application Support/MacNativeGames/TOTK2/texture-pack-path.txt`。
+
 材质包**默认关闭，设置中没有入口**，旧的 `texture-pack.txt` 开启记录不再生效。
 仅在需要时显式启用一次：
 
@@ -835,10 +915,16 @@ printf '%s\n' '/外置盘/已安装材质' > "$HOME/Library/Application Support/
 open --env TOTK_TEXTURE_PACK=1 "/游戏路径/Tears of the Kingdom.app"
 ```
 
-启用时一起加载经过校验的材质、容量表和 8 GB 内存布局；普通启动保留原版资源与内存布局。
+启用时一起加载经过校验的材质、容量表和 8 GB 内存布局（NS2 版已自带 10 GiB 内存池）；普通启动保留原版资源与内存布局。
 安装工具按 App 的实际游戏版本生成容量表，并保留各档分辨率的堆增量。更新材质包、游戏版本或画布档位后，
-安装到新目录并修改路径文件。`TOTK_TEXTURE_PACK_DIR` 可覆盖路径；显式关闭 8 GB 布局、文件缺失或其他模组
-替换同一容量表时会停止启动并记录原因。此功能只用于 Mac 的王国之泪。
+安装到新目录并修改路径文件。`TOTK_TEXTURE_PACK_DIR` 可覆盖路径；显式关闭 8 GB 布局（Switch 1）或文件缺失时会停止启动，
+并在屏幕上说明原因。此功能只用于 Mac 的王国之泪（含 Switch 2 Edition）。
+
+材质包可以和 `mods/v143` 里的模组一起用。游戏只读一张资源容量表，所以模组也带这张表时，应用模组（模组页的“应用模组”，
+或 `make_mod_manifest.py`）会把它和材质包的合并，每一项取大的那个，写进模组文件夹的 `.texture-pack`；开着材质包时游戏读这张
+合并的表，不开时读模组自己的。**换了材质包之后要再应用一次模组**：两张表没有互相合并过时，游戏会停止启动，并在屏幕上说明。
+两边都改的贴图以模组的为准。堆大小也这样合并：材质包总带着自己的堆表（`System/HeapSize/…HeapDef…`），需要自己堆大小的模组
+和它一起用时，每一块堆取两边大的那个。
 
 下面是把材质与其他模组合并的旧用法：
 
@@ -931,17 +1017,17 @@ python3 games/odyssey/scripts/make_mod_manifest.py "$MODDIR" --app "/path/to/Ody
 - 按更大渲染尺寸构建的 App（默认如此，供按键 3 使用）自己会替换 `SystemData/ProjectGraphicsQuality.szs`。脚本会把这个文件从 mod 的清单里去掉：两个覆盖层替换同一个文件时，启动会停止。
 - 游戏语言跟随 Mac 的首选语言。翻译 mod 替换某一种语言的文件（英语是 `LocalizedData/USen/...` 和 `LocalizedData/EUen/...`），游戏以该语言运行时显示。
 
-### 高清界面贴图包（旷野之息 1.9.0 和 1.6.0，王国之泪 1.4.3）
+### 高清界面贴图包（旷野之息 1.9.0 和 1.6.0，王国之泪 1.4.3 及 Switch 2 版）
 
 游戏的界面用小贴图（48x48 和 72x72 的按键、图标遮罩，以及彩色图标），3456x1944 的画面把它们放大约 2 倍，边缘因此发虚。
-Switch 1 游戏的 Mac App 可以改用更大的副本：贴图上传时，它在贴图包文件夹里找 `<key>.png`，图片尺寸是贴图的整数倍
+Switch 1 游戏及王国之泪 Switch 2 版的 Mac App 可以改用更大的副本：贴图上传时，它在贴图包文件夹里找 `<key>.png`，图片尺寸是贴图的整数倍
 （最多 8 倍，两个方向相同）时就使用它。没有图片的贴图仍用游戏自己的贴图。界面着色器使用归一化坐标，所以更大的图片
-画在同一位置、同一大小。清单已有旷野之息（1.9.0 和 1.6.0 的 key 相同，一个贴图包两个版本都能用）和王国之泪 1.4.3。
+画在同一位置、同一大小。清单已有旷野之息（1.9.0 和 1.6.0 的 key 相同，一个贴图包两个版本都能用）、王国之泪 1.4.3 和王国之泪 Switch 2 版（沿用 1.4.3 贴图排布和清单）。
 项目里不含任何游戏内容：图片来自你自己的游戏。
 
 | 环境变量 | 含义 |
 |---|---|
-| `MNG_UI_PACK_DIR` | 贴图包文件夹。默认 `~/Library/Application Support/MacNativeGames/<游戏>/ui-pack`，`<游戏>` 为 `BotW` 或 `TOTK`。 |
+| `MNG_UI_PACK_DIR` | 贴图包文件夹。默认 `~/Library/Application Support/MacNativeGames/<游戏>/ui-pack`，`<游戏>` 为 `BotW`、`TOTK` 或 `TOTK2`。 |
 | `MNG_UI_PACK=0` | 关闭贴图包。 |
 | `MNG_UI_PACK_HARVEST=<dir>` | 采集模式：把游戏绘制的每张界面贴图以 `<key>.png` 写入 `<dir>`，并在 `harvest.tsv` 里记一行。已在文件夹里的贴图不会重写，所以文件夹会随多次运行增长。 |
 | `MNG_UI_PACK_HARVEST_FS` | 要采集的片段着色器，写 key 前缀，用逗号分隔，或写 `*` 表示所有片段着色器。旷野之息默认 `87d90016,e6a88e12,e1f8208d`（图片着色器和温度计），其他游戏默认 `*`。 |
@@ -966,9 +1052,9 @@ key 为 `<哈希>-<宽>x<高>-<NVN 格式>`，哈希覆盖游戏存放的贴图�
      --screen-height 1944
    ```
 
-   王国之泪 1.4.3 用 `--game totk-1.4.3` 和 `TOTK` 文件夹。
+   王国之泪 1.4.3 用 `--game totk-1.4.3` 和 `TOTK` 文件夹；王国之泪 Switch 2 版用 `--game tk2` 和 `TOTK2` 文件夹。
 
-3. 照常启动游戏。日志（`~/Library/Logs/MacNativeGames/botw.log` 或 `totk.log`）里的 `[ui-pack]` 行会显示在用的图片数量。
+3. 照常启动游戏。日志（`~/Library/Logs/MacNativeGames/botw.log`、`totk.log` 或 `totk2.log`）里的 `[ui-pack]` 行会显示在用的图片数量。
 
 **图片怎么做。** 工具只制作该游戏清单（`games/botw/assets/ui_pack_keys.tsv`、`games/totk/assets/ui_pack_keys_v143.tsv`）里的贴图，
 按其中给定的绘制倍数和选项。它把每个遮罩描成精确的形状，再以贴图的 8 倍重画（最长边超过 128 像素时 4 倍，超过 256 时 2 倍），
@@ -1005,15 +1091,18 @@ ContourPy（BSD-3-Clause）追踪拟合场的轮廓，像素边界由本项目�
   - **UI 归档**是**合并**的：翻译模组的归档保留自己的贴图，同时接受构建对快捷菜单的改动——工具把合并后的归档写进模组
     目录，模组原文件保留为旁边的 `<name>.mod-original`，合并后的文件取代构建的覆盖层（#73）。如果模组改动了构建也会
     修改的成员（那些 capture 动画），工具会拒绝，而不是悄悄丢掉一侧；
-  - **堆表**由构建叠加：带 `--mod` 时 2K 覆盖文件是在模组那份堆表之上生成的；
+  - **堆表**写进模组文件夹的 `.heap`：模组那份，再按 App 的每一种输出尺寸各放大一份，游戏用它们代替 App 自己的，不需要
+    `--mod`。App 重新打包之后要再应用一次模组：给旧 App 做的堆表会让游戏停止启动，并在屏幕上说明；
   - 其余路径（比如 game-over 流程）留给 App，并打印说明排除了哪个文件。
-- 这些文件由 `make_mod_manifest.py` 自己处理：UI 归档按上面的方式合并，其它与 App 自身替换项相同的模组文件不会写进
-  清单（并打印一行说明），因为两份覆盖无法同时加载。堆表那一行说明 App 是否已经带着这些堆大小，
-  否则提示用 `--mod` 重新构建。
+- **字体**（`Font/Font*.bfarc.zs`）要的内存可能比游戏留给界面的多：用英文字体时游戏只剩 16 KB，字体归档里多一个字体，或者字体
+  带的字距更多，游戏就会在启动约一秒后结束。清单工具会算出模组的字体要多少内存，比游戏自己的多时，就写一份 `UI` 堆更大的
+  `.heap`。读不懂的字体会打印说明，模组照样写好。
+- 这些文件由 `make_mod_manifest.py` 自己处理：UI 归档按上面的方式合并，堆大小写进 `.heap`，其它与 App 自身替换项相同的模组
+  文件不会写进清单（并打印一行说明），因为两份覆盖无法同时加载。
 - 模组管理器（TKMM，或 Ryujinx 的 `mods/contents/<title id>/<name>`）给出的是同一个文件夹里的 `exefs/` 和 `romfs/`：
   把这个文件夹交给 `--mod`（里面的 `exefs` 补丁会合并，管理器合并出来的 `.ips` 可能一个文件里装着好几个模组的记录），
   再加上 `--install-mod-romfs` 让构建把对应版本的 mods 目录整个换成它的 `romfs/` 并生成清单（不需要再手动
-  `--exclude`：管理器的堆表和 App 的 2K 覆盖文件会自动协调）。每次在管理器里重新合并后都要重新构建，因为游戏启动时会逐个校验文件哈希。多个带代码
+  `--exclude`：管理器的堆表会写进 `.heap`）。每次在管理器里重新合并后都要重新构建，因为游戏启动时会逐个校验文件哈希。多个带代码
   补丁的 mod 也是这样合的：先在管理器里合并，再用 `--mod <管理器的输出文件夹> --install-mod-romfs` 构建；两个补丁文件改到同一批字节
   时构建会拒绝，并同时报出这两个文件。
 - [Graft](https://github.com/nickpetrovic/graft)（nickpetrovic 做的社区模组管理器，MIT，要从源码编译）是给这些 Mac App
@@ -1025,7 +1114,7 @@ ContourPy（BSD-3-Clause）追踪拟合场的轮廓，像素边界由本项目�
 
 ### 启动停止时
 
-游戏会关掉窗口，并在 `~/Library/Logs/MacNativeGames/totk.log` 写下最后一行原因，它上面一行就是出问题的文件。日志默认关闭：先用 `defaults write org.macnativegames.totk TOTK_DEBUG_LOG -bool YES`（旷野之息是 `org.macnativegames.botw`）打开，再启动一次。本页的 `grep` 检查也需要先打开日志。
+游戏会关掉窗口。macOS 会弹出提示，写明原因和做法，`~/Library/Logs/MacNativeGames/exits.log` 里也有同样的一行原因。完整日志 `~/Library/Logs/MacNativeGames/totk.log` 默认关闭：先用 `defaults write org.macnativegames.totk TOTK_DEBUG_LOG -bool YES`（旷野之息是 `org.macnativegames.botw`）打开，再启动一次。本页的 `grep` 检查也需要先打开日志。
 
 - `two overlays replace the same file`：清单里列了 App 自己也会替换的路径——通常是手工写的清单或别的工具写的清单（UI 归档
   的情况会改成合并而不是排除），
@@ -1057,3 +1146,7 @@ support 1”）。mip 级数超过尺寸允许的贴图在 Switch 上没人检�
   按 0 大小加载。槽名是逻辑资源路径（`Actor/...`），不是 RomFS 路径，在索引里查不到属正常。按参与合并的各张表求并集
   重建——值逐字节照抄，记录数组保持按 key 升序（游戏按 key 二分查找）——装进去之前再核对压缩结果的帧头。
   `games/totk/scripts/make_button_icons.py` 里的 `grow_restbl` 就是这种格式的一个写入示例。
+- **两个模组都带资源大小表（王国之泪）。** 模组页的“应用”不再让列表里靠下的那张整份替换别的：它写出一张表，以游戏
+  原表为底，每条记录取所有已打开模组里最大的值，格式照原表（`tools/builder/restbl_merge.py`，issue #2510）。这张表
+  不再算作冲突。只有一个模组带表时，只要它给某个文件的大小比游戏原表小（例如按别的游戏版本做的表），也这样合并：否则
+  游戏读那个文件时会内存不够而闪退。

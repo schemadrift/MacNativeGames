@@ -103,14 +103,14 @@ class Case(unittest.TestCase):
         path.write_bytes(text) if isinstance(text, bytes) else path.write_text(text)
         return path
 
-    def apply(self, *, version='v121', sites=None):
+    def apply(self, *, version='v121', sites=None, native=False):
         if sites is not None:
             original, patch_sites.sites = patch_sites.sites, lambda *a, **k: sites
             self.addCleanup(lambda: setattr(patch_sites, 'sites', original))
         stream = io.StringIO()
         with contextlib.redirect_stdout(stream):
             report = mod_exefs.apply(argparse.Namespace(exefs=self.exefs, mod=self.mod, version=version,
-                                                        output=self.output, report=self.report))
+                                                        output=self.output, report=self.report, subsdk_runtime=native))
         self.output_text = stream.getvalue()
         return report
 
@@ -302,6 +302,16 @@ class Case(unittest.TestCase):
         with self.assertRaisesRegex(mod_exefs.ModError, 'overlaps a site'):
             self.apply(sites=[site])
 
+    def test_the_switch_2_editions_sites_are_its_runtimes(self):
+        # tk2 (build_app.step_code_ns2): its reserved sites are the runtime's table (patch_sites.tk2_runtime_sites), so an
+        # edit away from them merges and the report counts them
+        self.retail()
+        self.patch(pchtxt([(0x40, b'\xaa\xbb\xcc\xdd')]))
+        report = self.apply(version='tk2')
+        self.assertEqual(report['version'], 'tk2')
+        self.assertEqual(report['reserved_sites'], len(patch_sites.sites('tk2', BUILD_ID.hex())))   # with this module's
+        self.assertGreaterEqual(report['reserved_sites'], len(patch_sites.tk2_runtime_sites()))         # rewriter tables
+
     def test_the_20_byte_build_id_still_finds_the_rewriters_cuts(self):
         # The build passes the 20 bytes at 0x40 while patch_nso.py's tables are keyed on the first 16: the report's
         # count must include the CUTS/OBS/PARAMS sites, or a mod patch on one is only stopped later by the rewriter.
@@ -320,6 +330,16 @@ class Case(unittest.TestCase):
         self.patch(pchtxt([(0x9000, b'\xaa')]))         # past the image
         with self.assertRaisesRegex(mod_exefs.ModError, 'outside main'):
             self.apply()
+
+    def test_native_plugin_requires_v143_and_a_free_slot(self):
+        self.retail()
+        self.patch(b'unknown', 'subsdk3')
+        with self.assertRaisesRegex(mod_exefs.ModError, 'v143'):
+            self.apply(native=True)
+        (self.exefs/'subsdk3').write_bytes(b'retail')
+        with self.assertRaisesRegex(mod_exefs.ModError, 'free slots'):
+            self.apply(version='v143', native=True)
+        self.assertFalse(self.output.exists())
 
     def test_two_patches_touching_the_same_bytes_are_refused(self):
         self.retail()

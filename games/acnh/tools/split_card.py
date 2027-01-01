@@ -45,7 +45,9 @@ def card_titles(card, keys, base_id):
         tickets = common_tickets(f, entries)
         records = nca_inventory(f, entries, keys)
         require(all(h[0x230:0x240] == bytes(16) for _, h in records),
-                'A rights-managed NCA on a card without tickets: this card cannot be split')
+                'this card image also holds an update or add-on content, but without its tickets, so it cannot be read: give the '
+                'game, the update and the add-ons as separate files. '
+                '（这个卡带文件里带了更新或追加内容，但缺少它们的票据，读不出来：请改放分开的本体、更新和追加内容文件。）')
         by_name = {name: (name, offset, size) for name, offset, size in entries}
         titles = []
         for record, header in records:
@@ -97,6 +99,17 @@ def stamp(path):
     return [str(path.resolve()), st.st_size, st.st_mtime_ns]
 
 
+def base_title(card, keys):
+    """The base game's title ID, from the content metas on the card: the one title whose ID is neither an update's nor an
+    add-on's (tools/open_packages.py splits the cards of other games)."""
+    with card.open('rb') as f:
+        kind, entries = container_entries(f, card.stat().st_size)
+        metas = {int(record['title_id'], 16) for record, _ in nca_inventory(f, entries, keys) if record['content_type'] == 1}
+    bases = [title for title in metas if not title & 0x1FFF]
+    require(len(bases) == 1, f'Expected one base game on the card, found {len(bases)}')
+    return bases[0]
+
+
 def split(card, keys_file, output, base_id):
     """{'base': Path, 'update': Path | None, 'update_version': int | None, 'dlc': [Path]} of the card's titles, as NSPs in
     output (reused when split.json says they were made from this card)."""
@@ -108,7 +121,8 @@ def split(card, keys_file, output, base_id):
             return result(output, done)
     except (OSError, ValueError, KeyError):
         pass
-    titles = card_titles(card, load_keys(Path(keys_file)), base_id)
+    keys = load_keys(Path(keys_file))
+    titles = card_titles(card, keys, base_title(card, keys) if base_id is None else base_id)
     require(sum(role == 'base' for role, *_ in titles) == 1, 'Expected one base game on the card')
     require(sum(role == 'update' for role, *_ in titles) <= 1, 'Expected at most one update on the card')
     if output.exists():
@@ -149,9 +163,9 @@ def main():
     parser.add_argument('card', type=Path)
     parser.add_argument('--keys', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
-    parser.add_argument('--title-id', default='01006F8002326000', help='the base game\'s title ID')
+    parser.add_argument('--title-id', default='01006F8002326000', help='the base game\'s title ID, or card: as the card says')
     args = parser.parse_args()
-    found = split(args.card, args.keys, args.output, int(args.title_id, 16))
+    found = split(args.card, args.keys, args.output, None if args.title_id == 'card' else int(args.title_id, 16))
     print(json.dumps({k: (str(v) if isinstance(v, Path) else [str(d) for d in v] if isinstance(v, list) else v)
                       for k, v in found.items()}, indent=2))
 

@@ -6,6 +6,7 @@
 static void screenshot_picture(void (^cb)(CGImageRef img));   /* the renderer's frame: this probe's small image */
 #define TOTK_SCREENSHOT_PICTURE screenshot_picture
 #include "../../runtime/frontend.m"
+#include "../cheats/stubs.h"   /* the 金手指 page without the cheat engine */
 #include <time.h>
 
 /* The renderer's next frame, for screenshot.h: this probe has none, so each request is a small image of its own (one per
@@ -41,13 +42,22 @@ static unsigned lastInputCode;
 static int heldInput[128];
 void runtime_input_key(unsigned code,int down){lastInputCode=code;if(code<128)heldInput[code]=down;if(down)inputDown++;else inputUp++;}
 void runtime_input_clear(void){}
+/* applet_host.c's virtual amiibo reader, which frontend.m's amiibo menu and picker call: no figures in this probe. */
+int runtime_amiibo_count(void){return 0;}
+const char *runtime_amiibo_name(int i){(void)i;return NULL;}
+int runtime_amiibo_current(void){return -1;}
+void runtime_amiibo_place(int i){(void)i;}
 void runtime_input_clear_window(void){inputClears++;memset(heldInput,0,sizeof heldInput);}
+uint8_t runtime_phone_rumble(void) { return 0; }
 #ifndef FRONTEND_REAL_GAMEPAD
 void runtime_gamepad_start(void){}
+MNGPhoneMotion runtime_phone_motion(void) { return 0; }
+void runtime_phone_pad_set(int seat, const uint8_t *sample){(void)seat;(void)sample;}
 void runtime_dsu_settings(RuntimeDSUSettings *out){*out=(RuntimeDSUSettings){.endpoint="127.0.0.1:26760"};}
 void runtime_dsu_status(RuntimeDSUStatus *out){*out=(RuntimeDSUStatus){0};}
 int runtime_dsu_apply(const RuntimeDSUSettings *settings){(void)settings;return 0;}
 void runtime_gamepad_focus(int on){(void)on;}
+int runtime_gamepad_game_input(void){return 1;}
 int runtime_gamepad_background_enabled(void){return 0;}
 void runtime_gamepad_background_set(int on){(void)on;}
 #endif
@@ -155,6 +165,7 @@ int hud_line_shown(int line){(void)line;return 1;}   /* fps_overlay.c: which lin
 int fps_overlay_full_hud(void){return 1;}
 int dm_gfx_fps_now(int *generated){if(generated)*generated=0;return -1;}
 void runtime_aspect_view(double w,double h){(void)w;(void)h;}
+void runtime_aspect_fullscreen(int on){(void)on;} int runtime_aspect_set_auto(void){return 0;} int runtime_aspect_auto(void){return 0;} int runtime_aspect_auto_available(void){return 0;}   /* Auto (aspect_patch.h) */
 int taa_enabled(void){return 0;}
 /* The settings panel (runtime/settings_panel.h) is not opened here. */
 void taa_set(int on){(void)on;}
@@ -175,6 +186,9 @@ int runtime_aspect_set_ratio(float r){(void)r;return 0;}
 float runtime_aspect_ratio(void){return 0;}
 float runtime_aspect_start(void){return 0;}
 int runtime_output_native(int mode,unsigned *w,unsigned *h){(void)mode;(void)w;(void)h;return 0;}
+int runtime_output_canvas_max(unsigned *w,unsigned *h){(void)w;(void)h;return 0;}   /* 自适应窗口分辨率 (game_patches*.c): no canvas here */
+int runtime_output_canvas_set(unsigned w,unsigned h){(void)w;(void)h;return 0;}
+uint64_t runtime_output_size_current(void){return 0;}
 #ifndef FRONTEND_REAL_GAMEPAD
 int runtime_gamepad_type_set(int type){return type;}
 #endif
@@ -183,6 +197,9 @@ int runtime_mouse_set(int on){return on;}
 int runtime_mouse_sensitivity(void){return 50;}
 int runtime_mouse_sensitivity_locked(void){return 0;}
 void runtime_mouse_sensitivity_set(int sensitivity){(void)sensitivity;}
+int runtime_l2_deadzone(void){return 10;}
+int runtime_l2_deadzone_locked(void){return 0;}
+void runtime_l2_deadzone_set(int percent){(void)percent;}
 #endif
 static int fixtureFrameLimit;
 void nvn_fps_lock_set(int fps){fixtureFrameLimit=fps;}
@@ -191,6 +208,7 @@ void totk_sr_start(const char *game,const char *version){(void)game;(void)versio
 void totk_sr_picture(int key,int visible){(void)key;(void)visible;}
 void totk_sr_window(int key,int visible){(void)key;(void)visible;}
 void totk_sr_view(int w,int h,int hz,int fullscreen){(void)w;(void)h;(void)hz;(void)fullscreen;}
+void mtl_hud_safe_top(int top){(void)top;}   /* hud_panel.inc: the corner boxes' top inset (full screen around the notch) */
 void totk_sr_settings(int open){(void)open;}
 void totk_sr_closing(void){fprintf(stderr,"[probe] state report: closing\n");}
 int nvn_fps_lock(void){return fixtureFrameLimit;}
@@ -202,6 +220,18 @@ void runtime_feedback_choose(int gyro,int on){(void)gyro;(void)on;}
 int runtime_rumble_gain_locked(void){return 0;}
 float runtime_rumble_gain(void){return 1;}
 void runtime_rumble_gain_set(float gain){(void)gain;}
+int runtime_haptics_available(void){return 0;}
+int runtime_haptics_locked(void){return 0;}
+int runtime_haptics_choice(void){return 0;}
+void runtime_haptics_choose(int on){(void)on;}
+int runtime_moves_available(void){return 0;}
+int runtime_moves_locked(void){return 0;}
+int runtime_moves_choice(void){return 0;}
+void runtime_moves_choose(int on){(void)on;}
+int runtime_auto_attach_available(void){return 0;}
+int runtime_auto_attach_choice(void){return 0;}
+int runtime_auto_attach_locked(void){return 0;}
+void runtime_auto_attach_choose(int on){(void)on;}
 int runtime_triggers_available(void){return 0;}
 int runtime_triggers_locked(void){return 0;}
 int runtime_triggers_choice(void){return 0;}
@@ -302,6 +332,7 @@ int main(int argc,char **argv){
   window.contentView=[[TOTKInputView alloc] initWithFrame:window.contentView.bounds];
   [window makeFirstResponder:window.contentView];
   front_install_menu();
+  phone_install_menu();
   [NSApp finishLaunching];
   if(mode==4){probe_command_input();return 0;}
   if(mode==5){probe_screenshot_generations();return 0;}
@@ -312,6 +343,11 @@ int main(int argc,char **argv){
   }
   if(mode==3){
    NSMenu *app=NSApp.mainMenu.itemArray[0].submenu;
+   NSMenuItem *phone=[app itemWithTitle:phone_text(@"手机手柄…", @"Phone Controller…")];
+   if(![phone.keyEquivalent isEqual:@"g"] || phone.keyEquivalentModifierMask!=(NSEventModifierFlagCommand|NSEventModifierFlagShift))
+       runtime_fail("phone controller menu missing");
+   MNGPhone *controller=phone.target;
+   if(controller!=phone_controller() || controller.server.listener || !controller.stopItem.hidden)runtime_fail("phone controller must start disabled");
    NSMenuItem *settings=app.itemArray[0];
    if(![settings.keyEquivalent isEqualToString:@","]||settings.action!=@selector(openSettings:))runtime_fail("native settings menu missing");
    [NSApp sendAction:settings.action to:settings.target from:settings];

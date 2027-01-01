@@ -14,6 +14,8 @@ import time
 GAME=Path(__file__).resolve().parent
 if str(GAME.parents[1]) not in sys.path:sys.path.append(str(GAME.parents[1]))   # the repository root, after this folder
 from tools.port_app.make_path import make_path  # noqa: E402  every port's make WORK= (issue #2284)   # first here (#2045)
+from tools import app_info, work_env  # noqa: E402
+from tools.port_app import adapter  # noqa: E402  a step that fails names its log (run_logged, run_to_log)
 VERSION='oot'
 TITLE='0400486024DEC000'
 # The App's languages, Info.plist CFBundleLocalizations: macOS offers a per-app language in System Settings only for an app
@@ -83,6 +85,16 @@ def prebuilt_runtime(work):
     import tools.prebuilt as prebuilt
     return all(prebuilt.keep_placed(GAME.parents[1],name,work/'build'/made) for name,made in prebuilt.OOT_PROGRAMS.items())
 
+def step_runner(work,env,tree):
+    """run(cmd,name[,cwd]): one step of the build, its whole output in <work>/logs/<name>.log. A failure is a ValueError
+    naming the step and its log (tools/port_app/adapter.run_logged): build_app.py and update_runtime.py print it as the
+    ERROR line and MNG Launcher sends that log with the error report. subprocess.run(check=True) left a Python traceback
+    and no step log: reports 32-34 of 2026-12-14 said only that import_nup.py "returned non-zero exit status"."""
+    def run(cmd,name,cwd=tree):
+        print(name,flush=True)
+        adapter.run_logged(cmd,work,name,env=env,cwd=cwd)
+    return run
+
 def build_runtime(work,log,jobs,env):
     """make the runtime into work/build; with -B when the sources' content is not the last build's (above). The
     release's prebuilt programs when the source has them: nothing is compiled."""
@@ -98,7 +110,7 @@ def build_runtime(work,log,jobs,env):
     if old!=digest:
         cmd.append('-B')
         print('runtime: built anew, '+('its sources differ from the last build' if old else 'no record of the sources it was built from'),flush=True)
-    with Path(log).open('w') as f:subprocess.run(cmd,cwd=work,stdout=f,stderr=subprocess.STDOUT,check=True,env=env)
+    adapter.run_to_log(cmd,log,Path(log).stem,env=env,cwd=work)   # a failure names the log (step_runner)
     stamp.parent.mkdir(parents=True,exist_ok=True);stamp.write_text(digest+'\n')
 
 def binary_chain(program):
@@ -229,9 +241,8 @@ def resolve_lists(tree, folder, logs, shared=None, mode='full'):
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
     title,manifest=folder/'pso_title.tsv',folder/'pso_manifest.tsv'
     for path in (title,manifest):path.unlink(missing_ok=True)   # never an older package's file
-    log=Path(logs)/'shader-list-resolve.log';log.parent.mkdir(parents=True,exist_ok=True)
-    with log.open('w') as f:
-        subprocess.run([sys.executable,'-I','-B',GAME/'scripts/shader_list.py','resolve',seed,shared,manifest,title],cwd=GAME,stdout=f,stderr=subprocess.STDOUT,check=True)
+    log=Path(logs)/'shader-list-resolve.log'
+    adapter.run_to_log([sys.executable,'-I','-B',GAME/'scripts/shader_list.py','resolve',seed,shared,manifest,title],log,'shader-list-resolve',cwd=GAME)
     for path in (title,manifest):
         if not path.is_file():raise ValueError(f'the shader list resolve wrote no {path}; see {log}')
     print(log.read_text().strip(),flush=True)
@@ -457,12 +468,19 @@ def compute_pipeline_archive(work, tree, lists, mode='full'):
         tool=subprocess.run([work/'build/oot-native',tree/'rewritten/oot','pipeline-archive',plan,*lists],
                        cwd=tree,env=env,stdout=f,stderr=subprocess.STDOUT)   # exit 1 when any row failed: judged from its report below
     reports=[json.loads(line) for line in log.read_text().splitlines() if line.startswith('{"render":')]
+    if not reports and tool.returncode<0:   # macOS or somebody ended the tool (report 2202: SIGKILL): the game is packaged, as Tears
+        # of the Kingdom's is (build_app.py mac_pipelines); what the tool had written stays for the next packaging
+        print(f"[RED] the pipeline archive tool was ended by signal {-tool.returncode}: the game's first start makes the pipelines instead; see {log}",flush=True)
+        return None
     if not reports:raise ValueError(f'pipeline archive exit {tool.returncode} without a completion report; see {log}')
     report=reports[-1]
     check_archive_libraries(report,libraries)
-    # A listed render row that cannot be built only misses the warm-up (it is built at its draw); every compute pipeline must be there (the index check below).
-    if report['write_failed'] or report['compute']+report['kept']<len(rows) or (report['failed'] and not lists):
-        raise ValueError('incomplete pipeline archive: '+str(report))
+    # Not every pipeline has to be there (2026-12-25; as Tears of the Kingdom's archive, build_app.py mac_pipelines): the
+    # game builds a missing one when it needs it. A file Metal did not write (6 reports, M1 and M2) or a compute shader its
+    # compiler dies on (7 reports, all M5 with macOS 26; the same shaders compile with macOS 27's compiler) used to throw
+    # away an hour or more of finished pipelines and leave the player without the game.
+    if not any(report.get(k) for k in('render','compute','mesh','kept')):raise ValueError('the pipeline archive tool made none: '+str(report))
+    if report['write_failed']:print(f"[RED] {report['write_failed']} archive files were not written, the game makes those pipelines itself; see {log}",flush=True)
     if report['failed']:print(f"[RED] {report['failed']} listed pipelines were not built; see {log}",flush=True)
     target=tree/f'build/pipelines{suffix}'
     try:   # the last record: an archive file of the same name, size and modification time keeps its digest (below)
@@ -475,7 +493,7 @@ def compute_pipeline_archive(work, tree, lists, mode='full'):
     index=target/f"pipelines-{report['arch']}.tsv"
     actual={line.split('\t')[0]for line in index.read_text().splitlines()} if index.exists() else set()
     missing=missing_compute(rows,actual)
-    if missing:raise ValueError(missing_compute_message(missing,report['arch'],log))
+    if missing:print('[RED] '+missing_compute_message(missing,report['arch'],log),flush=True)
     mesh_indexed=sum(1 for key in actual if key.startswith(MESH_KEY))
     if mesh_rows and not mesh_indexed:raise ValueError(f'the pipeline archive holds none of the {mesh_rows} listed mesh pipelines; see {log}')
     if mesh_indexed<mesh_rows:print(f'[RED] {mesh_rows-mesh_indexed} of {mesh_rows} listed mesh pipelines are not in the archive; see {log}',flush=True)
@@ -496,6 +514,24 @@ def compute_pipeline_archive(work, tree, lists, mode='full'):
                   files={n:d for n,(d,_) in digests.items()},file_identity={n:list(i) for n,(_,i) in digests.items()})
     (target/'compute-manifest.json').write_text(json.dumps(report,indent=2)+'\n')
     return target
+
+def patched_shaders(tree,mode='full'):
+    """build/patched-shaders<suffix>.pack: the patched shader sources the pipeline-archive tool compiled (its folder's
+    variants/<SHA-256>.metal, nvn_mtl.m variant_record), which the App compiles before the title instead of in play
+    (nvn_patched_ahead.h). Raw deflate, a zero byte after each text. A file whose name is not its digest is left out.
+    None when there is none: the App then has no pack and compiles them when first drawn, as before."""
+    import zlib
+    suffix=shader_dirs(tree,mode)[2]
+    texts=[]
+    for p in sorted((tree/f'build/compute-pipelines/archive{suffix}/variants').glob('*.metal')):
+        text=p.read_bytes()
+        if text and b'\0' not in text and hashlib.sha256(text).hexdigest()==p.stem:texts.append(text)
+    if not texts:return None
+    packer=zlib.compressobj(6,zlib.DEFLATED,-15)
+    out=tree/f'build/patched-shaders{suffix}.pack';part=out.with_name(out.name+'.part')
+    part.write_bytes(packer.compress(b''.join(t+b'\0' for t in texts))+packer.flush());os.replace(part,out)
+    print(f'   patched shaders: {len(texts)} compiled before the title, {out.stat().st_size/1e6:.0f} MB',flush=True)
+    return out
 
 RENDER_ROWS=('R\t','B\t','T\t')   # the warm rows that are render pipelines (shader_list.py row kinds)
 MESH_ROWS=('M\t',)                 # mesh pipelines: archived since 2026-11-11 (nvn_mesh_tasks.inc mtk_archive_key)
@@ -590,6 +626,8 @@ def package_app(work,tree,out,game_data_mode='app',game_data_folder=None,shared=
     took('pool sources')
     pipelines=compute_pipeline_archive(work,tree,lists,mode) if shader_record else None
     took('pipeline archive')
+    patched=patched_shaders(tree,mode) if shader_record else None   # after the archive: the tool writes the sources
+    took('patched shaders')
     prepared=shader_bundle(tree,shader_record,mode) if shader_record else None
     piped=pipeline_bundle(tree,pipelines,suffix) if pipelines else None
     took('shader data and pipeline bundles')
@@ -605,8 +643,11 @@ def package_app(work,tree,out,game_data_mode='app',game_data_folder=None,shared=
     iconed=subprocess.run([sys.executable,GAME/'scripts/make_vr_icons.py','--romfs',tree/'extracted/oot/romfs','--output',vr_icons])
     if iconed.returncode:print('   VR item icons could not be made: the VR item wheel shows names',flush=True)
     took('VR item icons')
-    temporary=out.with_name('.'+out.name+'.ready')
-    if temporary.exists():raise ValueError('unfinished App staging directory exists; left untouched: '+str(temporary))
+    place_names=tree/'extracted/oot/place-names.json'   # the game's Chinese names for the 瞬移 page; without them it is English
+    named=subprocess.run([sys.executable,GAME/'scripts/make_place_names.py','--romfs',tree/'extracted/oot/romfs','--output',place_names])
+    if named.returncode:print('   瞬移: the game\'s Chinese names could not be read: the page shows English names',flush=True)
+    took('瞬移 names')
+    temporary=build_helpers().new_app_staging(out)
     mac=temporary/'Contents/MacOS';res=temporary/'Contents/Resources';data=res/'totk'
     mac.mkdir(parents=True);data.mkdir(parents=True)
     clone_file(work/'build/oot-native',mac/'OcarinaOfTime')
@@ -634,6 +675,7 @@ def package_app(work,tree,out,game_data_mode='app',game_data_folder=None,shared=
     shutil.copytree(opening_overlay,data/'extracted/oot/romfs-patches',copy_function=clone_file)
     if not made.returncode:shutil.copytree(vr_rig,data/'extracted/oot/vr-rig',copy_function=clone_file)
     if not iconed.returncode and vr_icons.is_dir():shutil.copytree(vr_icons,data/'extracted/oot/vr-icons',copy_function=clone_file)
+    if not named.returncode and place_names.is_file():clone_file(place_names,data/'extracted/oot/place-names.json')
     # Reuse the repository's existing game-data packaging. Its signed helper
     # avoids hashing an unchanged 26 GB image on every native runtime update.
     build_app=build_helpers()
@@ -654,18 +696,23 @@ def package_app(work,tree,out,game_data_mode='app',game_data_folder=None,shared=
     title,manifest=lists   # the archive's lists, beside the shader map, where the runtime and the launcher look (build_app.py resolve_lists)
     clone_file(title,data/'build/pso_title.tsv');clone_file(manifest,data/'build/pso_manifest.tsv')
     if c1:clone_file(c1,data/'build/c1_bounded.tsv')   # beside the shader map, where nvn_mtl.m c1_bounded_load reads it
+    if patched:clone_file(patched,data/'build/patched-shaders.pack')   # beside it too: nvn_mtl.m patched_ahead
     if pools:clone_file(pools,data/'build/pool_sources.tsv')   # beside it too: nvn_mtl.m pool_list_load
     if pipelines:check_archive_lists(data/'build')   # never an App whose archive was built from other lists
     took('App assembled')
     # VideoToolbox is the primary AV1 decoder; the bounded dav1d fallback is linked statically (build_app.codec_libraries
     # builds it from its pinned source), so the App carries no dylib for it, only its license.
     clone_file(GAME/'third_party/dav1d-COPYING',res/'licenses/dav1d-COPYING')
-    info=dict(CFBundleDevelopmentRegion='en',CFBundleExecutable='OcarinaOfTime',CFBundleIdentifier='org.macnativegames.oot',CFBundleName='Ocarina of Time',CFBundleDisplayName='Ocarina of Time',CFBundlePackageType='APPL',CFBundleShortVersionString='131072',CFBundleVersion='131072',LSMinimumSystemVersion='26.0',NSHighResolutionCapable=True,LSSupportsGameMode=True,GCSupportsControllerUserInteraction=True,CFBundleLocalizations=list(APP_LOCALIZATIONS))
+    # No Game Mode: with it macOS puts the GPU in a slow state about half a minute into play (M4 Max, 60 fps lock, 2K, on mains,
+    # 2026-12-27: 685 MHz and 100 % busy for 63 of 79 s in Hyrule Field; without it never, 1380 MHz and 69 % busy), and a
+    # heavier view then has no time left. games/ark/scripts/package_app.py leaves it out for the same reason.
+    info=dict(CFBundleDevelopmentRegion='en',CFBundleExecutable='OcarinaOfTime',CFBundleIdentifier='org.macnativegames.oot',CFBundleName='Ocarina of Time',CFBundleDisplayName='Ocarina of Time',CFBundlePackageType='APPL',CFBundleShortVersionString='131072',CFBundleVersion='131072',LSMinimumSystemVersion='26.0',NSHighResolutionCapable=True,LSSupportsGameMode=False,GCSupportsControllerUserInteraction=True,CFBundleLocalizations=list(APP_LOCALIZATIONS))
     icon=tree/'build/AppIcon.icns'   # the game's icon (assets/app-icon-original.json, made by build), as build_app.py puts it in the app
     if icon.is_file():clone_file(icon,res/'AppIcon.icns');info['CFBundleIconFile']='AppIcon'
     # The microphone, off unless the settings panel's switch is on (runtime/audio_input.h, app/launcher.m microphone_setting):
     # macOS shows this when it asks; without it the request ends the process
     info['NSMicrophoneUsageDescription']=MICROPHONE_USAGE
+    build_app.record_controller_access(info,'oot')   # the Switch 2 Pro Controller, as in the other Zelda games
     if game_data_mode=='library':info['MNGGameDataFolder']=str(game_data_folder)
     info['MNGShaders']=mode   # shader_mode: 'title' is a quick build, filled in by MNG Launcher's 补全着色器 (update_shaders)
     info['MNGContributionFolder']=str(contrib_folder())   # app/launcher.m contrib_file: where players find it, as build_app.py sets it
@@ -673,7 +720,7 @@ def package_app(work,tree,out,game_data_mode='app',game_data_folder=None,shared=
     commit=build_app.source_commit()
     if commit:info['MNGSourceCommit']=commit   # the HUD box and the Update page name the commit the app was built from
     build_app.record_launcher_version(info)    # the HUD's build line: the Launcher that built the app, before the commit
-    (temporary/'Contents/Info.plist').write_bytes(plistlib.dumps(info));(temporary/'Contents/PkgInfo').write_bytes(b'APPL????')
+    (temporary/'Contents/Info.plist').write_bytes(app_info.dumps(info));(temporary/'Contents/PkgInfo').write_bytes(b'APPL????')
     # build_app.sign_app: the designated requirement is the bundle ID, so macOS keeps the player's "removable volume"
     # permission across updates. A plain ad-hoc signature made it this build's code hash: every update asked again, and an
     # app started with open waited in launcher.m running_game's open() until someone clicked (2026-11-15, TCC.db: oot's
@@ -685,8 +732,11 @@ def package_app(work,tree,out,game_data_mode='app',game_data_folder=None,shared=
     # signature-only bundle, which is only complete once install_app moved the installed one in.
     # The installed .app folder stays and takes the new contents: macOS keeps its first-run check of an app with the folder.
     while app_running(out):time.sleep(5)   # the build may have taken a while: the App is replaced only once it is closed
-    build_app.install_app(temporary,out)
+    replaced=[]   # deleted only once the new App passes its check, as Tears of the Kingdom's (build_app.check_installed)
+    build_app.install_app(temporary,out,remove=replaced.append)
     took('installed, its seal checked')
+    build_app.check_installed(out,work/'logs',replaced)
+    took('started once to check it, so macOS has read it')
     # What this build replaced and no later one reads (old translation contexts, moved-aside bundles and libraries,
     # chain-named pipeline folders): the work folder had grown to 256 GB by 2026-11-17 (work_prune.py; user: "每次 更新完
     # 要清理 … 不影响极速更新"). Only after the App is in place, so a failed build keeps everything.
@@ -705,8 +755,8 @@ def missing_compute_message(missing,arch,log):
     """#2070: name the shaders whose compute pipelines this Mac's Metal compiler could not build, instead of a bare error."""
     return (f"{len(missing)} compute pipeline{'s' if len(missing)!=1 else ''} could not be built on this Mac ({arch}): "
             +', '.join(missing[:10])+(' …' if len(missing)>10 else '')
-            +f". The Metal compiler failed on {'them' if len(missing)!=1 else 'it'}; the reason is in {log}. "
-            'Please report the shader key and the log lines in an issue.')
+            +f"; the reason is in {log}. The game is packaged without {'them' if len(missing)!=1 else 'it'} and tries again while it plays; "
+            'what still does not build is left out of the picture. On an M5 with macOS 26, macOS 27 has a newer Metal compiler.')
 
 def app_running(app):
     """The game is running from this App. The Update window runs the same executable as "--update-install <pid>" or
@@ -745,7 +795,7 @@ def seed_context_matches(tree,metadata):
             return True
     return False
 
-def update_blocker(work, mode='full', remake=False):
+def update_blocker(work, mode='full', remake=False, code=False, app=None):
     """Why this work folder cannot take an update without the full build ('' when it can): its last full build's files
     are missing, its shaders are of another translation chain or translator than this repository's (the seed's
     translation_context), or its rewritten modules are not this repository's. update_runtime refuses then, and
@@ -755,12 +805,22 @@ def update_blocker(work, mode='full', remake=False):
     translation chain is needed for it: only the game files and this repository's rewritten modules.
     remake (the fast update, update_runtime.py --seed; user 2026-11-17: "oot 加上"): every shader is translated again
     from the work folder's game files, as the full build does, so a changed chain or translator does not stop it either.
-    The seed's cache is a folder per translation context (prepare_ns2_seed.py), so nothing of the old chain is reused."""
+    The seed's cache is a folder per translation context (prepare_ns2_seed.py), so nothing of the old chain is reused.
+    code: the update rewrites main itself (code_steps), so main need not be the rewrite the work folder has.
+    app: the App to update; its own game data stands in for a work folder's that is gone (build_app.py image_blocker)."""
     work=Path(work);tree=work/'oot';seed,libraries,_=shader_dirs(tree,'title' if mode=='title' else 'full')
     manifest=seed/'seed-manifest.json'
     shaders=() if mode=='title' or remake else (manifest,libraries/'libraries-manifest.json')
-    for needed in (*shaders,tree/'extracted/oot/romfs/index.json',tree/'rewritten/oot'):
+    # what the update reads later on, one by one: a work folder that lost files (the site's reports 1503, 1529, 1639)
+    # stopped in the middle with a Python error instead of taking the full build
+    modules=json.loads((GAME/'assets/expected-v131072.json').read_text())['rewritten_sha256']
+    kept=[tree/'build/shader-map.tsv',*(tree/'extracted/oot/elf'/n.replace('.patched.bin','.elf') for n in modules),
+          *(tree/'rewritten/oot'/n for n in modules),*(tree/'rewritten/oot'/n.replace('.patched.bin','.fixups.tsv') for n in modules)]
+    for needed in (*shaders,tree/'extracted/oot/romfs/index.json',tree/'rewritten/oot',*kept):
         if not needed.exists():return f'{needed} is missing: run the full build once with this work folder'
+    if app:
+        why=build_helpers().image_blocker(tree,'oot',app)
+        if why:return why
     if mode!='title' and not remake:
         scripts=str(GAME/'scripts')
         if scripts not in sys.path:sys.path.insert(0,scripts)
@@ -771,24 +831,28 @@ def update_blocker(work, mode='full', remake=False):
     expected=json.loads((GAME/'assets/expected-v131072.json').read_text())
     for name,want in expected['rewritten_sha256'].items():
         if sha(tree/'rewritten/oot'/name)==want:continue
-        if name=='main.patched.bin' and not mod_rewrite_current(tree):continue   # a merged code mod's main (merge_mod_code)
+        if name=='main.patched.bin' and (code or not mod_rewrite_current(tree)):continue   # a merged code mod's main (merge_mod_code), or one made again now
         return 'rewritten module differs from this repository: run the full build: '+name+(' ('+mod_rewrite_current(tree)+')' if name=='main.patched.bin' else '')
     return ''
 
-def update_runtime(app,work=None,remake=False,shared=None):
+def update_runtime(app,work=None,remake=False,shared=None,code=False,mod=None):
     """Put a new runtime into an App this build made, keeping its shaders: rebuild the runtime and its pipeline archive only.
     The translations and Metal libraries of the last full build are reused; a new translation chain, translator or request
     code needs remake (the fast update: every shader translated again from the work folder, no game files or keys) or the
     full build. A running game is waited for, not closed. shared: the shared list to bring the App up to (update_runtime.py
     newest_shader_list: the newest on GitHub; user 2026-11-17 "极速更新也要补新着色器"): its variants the seed lacks are
-    translated and its pipelines made, as update_shaders does; else this repository's copy."""
+    translated and its pipelines made, as update_shaders does; else this repository's copy.
+    code: main is made again first (code_steps) with the code patches of mod (a folder with exefs/; None: the retail
+    main), as the full build makes it: switching a code mod on or off takes this update, not the full build (user
+    2026-12-07: OoT Character Select installed with a click, in effect at the game's next start). The shaders, the
+    pipelines and the game data do not depend on main."""
     app=Path(app).resolve();work=Path(work).expanduser().resolve() if work else build_helpers().recorded_work_folder(app,'OcarinaOfTime_build')[0]   # the app's own record first
     repo=GAME.parents[1]
     if work==repo or repo in work.parents:raise ValueError('game build data must remain outside the source checkout')
     tree=work/'oot'
     mode=shader_mode(app)
     if mode=='none':mode='full'   # an update always carries shaders, as before (an App of OOT_BUNDLE_SHADERS=0 gets them all)
-    blocker=update_blocker(work,mode,remake=remake)
+    blocker=update_blocker(work,mode,remake=remake,code=code,app=app)
     if blocker:raise ValueError(blocker)
     if remake and mode!='title':print('fast update: every shader is translated again from the work folder (a new translation chain or translator)',flush=True)
     told=False
@@ -796,14 +860,17 @@ def update_runtime(app,work=None,remake=False,shared=None):
         if not told:print('waiting for the game to close',flush=True);told=True
         time.sleep(5)
     start=time.monotonic()
+    build_helpers().restore_image(tree,'oot',app)
     sync_tree(GAME,tree)
     logs=work/'logs';logs.mkdir(exist_ok=True)
     print('building the runtime',flush=True)
     env=dict(os.environ,DM_RULESET='native',DM_PRIVATE_GATES='0')
     build_runtime(work,logs/'native-runtime.log',os.cpu_count() or 4,env)
-    def run(cmd,name,cwd=tree):
-        print(name,flush=True)
-        with (logs/(name+'.log')).open('w') as f:subprocess.run([str(x)for x in cmd],cwd=cwd,env=env,stdout=f,stderr=subprocess.STDOUT,check=True)
+    run=step_runner(work,env,tree)
+    if code:
+        py=tools_python(work,run)
+        print('code mods: '+(f'merging {Path(mod).name} into main' if mod else 'main without code mods'),flush=True)
+        code_steps(tree,Path(mod).expanduser().resolve() if mod else None,run,py)
     install_translator(tree)   # the seed below is this repository's translator's; so must the App's in-game one be
     # The new runtime asks for every translation again: the ones whose request is the same are kept, the others made again
     # (prepare_ns2_seed.py, totk_shader_rt.m seed_verified), and only the libraries whose source changed are compiled.
@@ -811,6 +878,80 @@ def update_runtime(app,work=None,remake=False,shared=None):
     folder=plistlib.loads((app/'Contents/Info.plist').read_bytes()).get('MNGGameDataFolder')
     package_app(work,tree,app,'library' if folder else 'app',folder,shared=shared,mode=mode)
     print(f'updated {app} in {time.monotonic()-start:.0f} s',flush=True)
+
+CODE_FILES=('rewritten/oot','build/game-data/oot')   # what of the App depends on main (package_app, prepare_runtime.py)
+
+def app_code_file(folder,name):
+    """Whether package_app puts this file of the work folder's CODE_FILES folder in the App: of rewritten/oot only the
+    modules and the mod's edits (its tables and records stay in the work folder), of build/game-data/oot every file."""
+    return folder!='rewritten/oot' or name.endswith('.patched.bin') or name==MOD_EDITS
+
+def code_only_blocker(app,tree):
+    """'' when the App was made from this work folder as it is (its rewriter and the modules other than main are the
+    folder's), so only main need change; else why not (the express update then makes the whole App again)."""
+    data=Path(app)/'Contents/Resources/totk'
+    for rel in ('build/game-data/oot/rewriter.txt','rewritten/oot/sdk.patched.bin','rewritten/oot/subsdk0.patched.bin'):
+        mine,theirs=tree/rel,data/rel
+        if not mine.is_file() or not theirs.is_file() or sha(mine)!=sha(theirs):
+            return f'the App\'s {rel} is not the work folder\'s'
+    return ''
+
+def update_code(app,work=None,mod=None,stage=False):
+    """Only main, after the code mods switched on changed (user 2026-12-07, OoT Character Select from the game's 模型选择
+    page: "边玩边装，只重启 2–3 分钟"): main merged with mod's code patches (None: the retail main), rewritten, checked and
+    bound (code_steps), then the App's files that carry it (CODE_FILES) replaced in place and the App signed again. No
+    source sync and no runtime build: the App's runtime, shaders, pipelines and game data stay, none of them depends on
+    main. An App not made from this work folder as it is (code_only_blocker) is refused: update_runtime.py --code-only
+    runs the express update with the code then. A failure puts the App's old files back.
+    stage: only the work folder's part (code_steps), while the game still plays (the in-game install's first half; user
+    2026-12-07 "做 123"): the App is not touched, and the later update_code finds main rewritten and checked already."""
+    app=Path(app).resolve();work=Path(work).expanduser().resolve() if work else build_helpers().recorded_work_folder(app,'OcarinaOfTime_build')[0]
+    tree=work/'oot'
+    blocker=code_only_blocker(app,tree)
+    if blocker:raise ValueError(f'code only is not enough ({blocker}): run the express update with the code')
+    py=work/'venv/bin/python'
+    if not py.exists():raise ValueError(f'{py} is missing: run the full build once with this work folder')
+    told=stage   # staging does not touch the App: the game may play on
+    while not stage and app_running(app):
+        if not told:print('waiting for the game to close',flush=True);told=True
+        time.sleep(1)
+    start=time.monotonic()
+    logs=work/'logs';logs.mkdir(exist_ok=True)
+    env=dict(os.environ,DM_RULESET='native',DM_PRIVATE_GATES='0')
+    run=step_runner(work,env,tree)
+    print('code mods: '+(f'merging {Path(mod).name} into main' if mod else 'main without code mods'),flush=True)
+    code_steps(tree,Path(mod).expanduser().resolve() if mod else None,run,py)
+    if stage:
+        print(f'staged the code in {work} in {time.monotonic()-start:.0f} s: the App is replaced when the game is closed',flush=True)
+        return
+    data=app/'Contents/Resources/totk'
+    backup=app.with_name('.'+app.name+'.code-backup');shutil.rmtree(backup,ignore_errors=True)   # beside the App: same volume, so moves are renames
+    changed=[]   # (path in the App, its backup or None when it was not there)
+    try:
+        for rel in CODE_FILES:
+            new,old=tree/rel,data/rel
+            names={p.name for p in new.iterdir() if p.is_file()}|{p.name for p in old.iterdir() if p.is_file()}
+            for name in sorted(n for n in names if app_code_file(rel,n)):
+                source,target=new/name,old/name
+                if source.is_file() and target.is_file() and sha(source)==sha(target):continue
+                kept=backup/rel/name if target.is_file() else None
+                if kept:kept.parent.mkdir(parents=True,exist_ok=True);os.replace(target,kept)
+                changed.append((target,kept))
+                if source.is_file():
+                    part=target.with_name('.'+name+'.part');clone_file(source,part);os.replace(part,target)
+        print('App files replaced: '+(', '.join(str(t.relative_to(data)) for t,_ in changed) or 'none'),flush=True)
+        build_helpers().sign_app(app,logs)
+        problem=build_helpers().seal_problem(app)
+        if problem:raise ValueError(f'{app}: its signature does not verify after the code update (codesign --verify --strict: {problem})')
+    except BaseException:
+        for target,kept in reversed(changed):
+            target.unlink(missing_ok=True)
+            if kept:os.replace(kept,target)
+        if changed:build_helpers().sign_app(app,logs)
+        print('the App\'s old files are back',flush=True)
+        raise
+    shutil.rmtree(backup,ignore_errors=True)
+    print(f'updated the code of {app} in {time.monotonic()-start:.0f} s',flush=True)
 
 def update_shaders(app,listfile,work=None):
     """Only the shaders and pipelines of an App this build made, from another shared list (shader_update.py: the newest
@@ -822,6 +963,7 @@ def update_shaders(app,listfile,work=None):
     tree=work/'oot'
     # the App's own seed (a quick App's is shader-seed-title): its translations are of this repository's chain and translator
     manifest=shader_dirs(tree,shader_mode(app))[0]/'seed-manifest.json'
+    if not manifest.exists():manifest=build_helpers().app_seed_manifest(app) or manifest   # the app says it too (site reports 1970, 1971)
     for needed in (manifest,tree/'extracted/oot/romfs/index.json',work/'build/oot-native'):
         if not needed.exists():raise ValueError(f'{needed} is missing: the work folder cannot translate shaders (a full build makes it)')
     metadata=json.loads(manifest.read_text())
@@ -833,20 +975,28 @@ def update_shaders(app,listfile,work=None):
         time.sleep(5)
     start=time.monotonic();logs=work/'logs';logs.mkdir(exist_ok=True)
     env=dict(os.environ,DM_RULESET='native',DM_PRIVATE_GATES='0')
-    def run(cmd,name,cwd=tree):
-        print(name,flush=True)
-        with (logs/(name+'.log')).open('w') as f:subprocess.run([str(x)for x in cmd],cwd=cwd,env=env,stdout=f,stderr=subprocess.STDOUT,check=True)
+    run=step_runner(work,env,tree)
     install_translator(tree)   # the App's in-game translator is the one the seed is checked against above
     shader_steps(work,tree,logs,run,shared=listfile)   # every shader: a quick App becomes a full one (补全着色器)
     folder=plistlib.loads((app/'Contents/Info.plist').read_bytes()).get('MNGGameDataFolder')
     package_app(work,tree,app,'library' if folder else 'app',folder,shared=listfile,mode='full')
     print(f'updated the shaders of {app} in {time.monotonic()-start:.0f} s',flush=True)
 
+def tools_python(work,run):
+    """<work>/venv's Python with requirements.txt, made when it is missing or broken (a Launcher moved away, the folder
+    tidied up): an update makes it as the full build does, not only tells of it (the website's reports 401-403)."""
+    py=work/'venv/bin/python'
+    if not work_env.usable(work/'venv'):run([sys.executable,'-m','venv','--clear',work/'venv'],'python-environment',work)
+    dependencies=subprocess.run([py,'-c','import lz4.block,capstone,zbic'],capture_output=True)
+    if dependencies.returncode:run([py,'-m','pip','install','-r',GAME/'requirements.txt'],'python-dependencies',work)
+    return py
+
+
 def shader_steps(work,tree,logs,run,device=False,shared=None,mode='full'):
     """The seed of the full build and of a runtime update: every translation the runtime asks for, a cached one kept when
     the runtime's request for it is the one it was made from (prepare_ns2_seed.py; user 2026-11-11: "如何让 快速更新 不要这么
     容易失效"), and on the Mac the Metal libraries, compiled only where the translation changed (build_shader_libs.py)."""
-    py=work/'venv/bin/python'
+    py=tools_python(work,run)
     shared=Path(shared) if shared else GAME/'assets/shader_list.tsv'   # recorded bind states and pipelines (scripts/shader_list.py merge): listed variants and the warm-up lists; shader_update.py gives the newest from GitHub
     only=title_shader_file(tree,shared) if mode=='title' else None   # a quick build: the title rows' shaders only
     seed,libraries,_=shader_dirs(tree,mode)
@@ -956,6 +1106,59 @@ def mod_rewrite_current(tree):
     if not (tree/'rewritten/oot'/MOD_EDITS).is_file():return f'rewritten/oot/{MOD_EDITS} is missing'
     return ''
 
+STRUCTCK_RECORD='.structck-passed.json'   # beside the module in rewritten/oot; never in the App (app_code_file)
+
+def structck_inputs(tree,name,source):
+    """What structck's verdict on rewritten/oot/<name> rests on: the module and the rewriter's records of it (every
+    rewritten/oot/<name>.* file but the verdict and the mod's edit list, written after it), the module it was rewritten from with the mod's data words beside
+    it, and the d2r scripts (structck.py, patch_nso.py and what they import). The same inputs give the same verdict, so the
+    check is not run twice on them (2026-12-07: the in-game install checks main while the game plays; the restart then
+    took 37 s to check the same bytes again)."""
+    rewritten=tree/'rewritten/oot';source=Path(source)
+    files={f'rewritten/{p.name}':sha(p) for p in sorted(rewritten.glob(name+'.*')) if p.is_file() and not p.name.endswith(STRUCTCK_RECORD) and p.name!=MOD_EDITS}
+    files['source']=sha(source)
+    data=source.with_name(source.name+'.data')
+    if data.is_file():files['source.data']=sha(data)
+    for p in sorted((tree/'third_party/d2r').glob('*.py')):files['d2r/'+p.name]=sha(p)
+    return files
+
+def structck_passed(tree,name):
+    """The inputs structck last passed rewritten/oot/<name> with ({} when it never did, or they are unreadable)."""
+    try:return json.loads((tree/'rewritten/oot'/(name+STRUCTCK_RECORD)).read_text())
+    except (OSError,ValueError):return {}
+
+def code_steps(tree,mod,run,py):
+    """main from the retail module, or with the code patches of mod (a folder with exefs/, None for none) merged first
+    (merge_mod_code), rewritten when its rewrite is not already the one this merge needs, checked (structck), and the
+    loader bound to the modules (phase12-validation.json, prepare_runtime.py). The full build and the express update with
+    other code mods (update_runtime code=True; user 2026-12-07: a code mod takes effect without the full build, the rest of
+    the app does not depend on main) both run it. Returns the merge report, or None for the retail main."""
+    code=tree/'extracted/oot/exefs'
+    expected=json.loads((GAME/'assets/expected-v131072.json').read_text())
+    rewritten=tree/'rewritten/oot';rewritten.mkdir(parents=True,exist_ok=True)
+    merged=merge_mod_code(tree,mod,run,py) if mod else None
+    if not merged:(rewritten/MOD_EDITS).unlink(missing_ok=True);(tree/MOD_REPORT).unlink(missing_ok=True)   # retail main
+    def rewrite(name):
+        modded=merged is not None and name=='main'
+        source=tree/MOD_MAIN if modded else code/name
+        target=rewritten/(name+'.patched.bin');want=merged['rewritten_main_sha256'] if modded else expected['rewritten_sha256'].get(target.name)
+        if not want or not target.exists() or sha(target)!=want:run([py,'third_party/d2r/patch_nso.py',source,rewritten,name],'rewrite-'+name)
+        checked=structck_inputs(tree,name,source)
+        if structck_passed(tree,name)==checked:print('verify-rewrite-'+name+': these bytes passed it before',flush=True)
+        else:
+            run(build_helpers().with_objdump([py,'third_party/d2r/structck.py',rewritten,name,source]),'verify-rewrite-'+name)
+            (rewritten/(name+STRUCTCK_RECORD)).write_text(json.dumps(checked,indent=2,sort_keys=True)+'\n')
+        if modded:merged['rewritten_main_sha256']=sha(target);(tree/MOD_REPORT).write_text(json.dumps(merged,indent=2)+'\n')   # the mod's bytes are bound by this hash
+        elif sha(target)!=want:raise ValueError('rewrite differs from verified rules: '+name)
+    with concurrent.futures.ThreadPoolExecutor(2)as pool:list(pool.map(rewrite,['main','subsdk0','sdk']))
+    if merged:write_mod_edits(rewritten/MOD_EDITS,merged)
+    hashes={str(p.relative_to(tree)):sha(p)for p in [*(code/n for n in ('main','subsdk0','sdk')),*(rewritten/(n+'.patched.bin')for n in ('main','subsdk0','sdk'))]}
+    report=tree/'analysis/oot-port/phase12-validation.json';report.parent.mkdir(parents=True,exist_ok=True)
+    report.write_text(json.dumps(dict(format=1,status='pass',rom_version='oot',module_file_sha256=hashes,
+                                      **({'mod_exefs':{k:merged[k]for k in('folder','folder_sha256','patches','edit_bytes','patched_main_sha256','rewritten_main_sha256','rewriter_sha256','notes')}}if merged else{})),indent=2)+'\n')
+    run([py,'scripts/prepare_runtime.py','--version','oot'],'prepare_runtime')
+    return merged
+
 def build(args, source):
     if args.platform not in ('macos','ios'):raise ValueError('Ocarina of Time has macOS and iOS build paths only')
     device=args.platform=='ios'
@@ -989,13 +1192,8 @@ def build(args, source):
     work.mkdir(parents=True,exist_ok=True);tree=work/'oot';logs=work/'logs';logs.mkdir(exist_ok=True)
     sync_tree(GAME,tree)
     env=dict(os.environ,DM_RULESET='native',DM_PRIVATE_GATES='0')
-    def run(cmd,name,cwd=tree):
-        print(name,flush=True)
-        with (logs/(name+'.log')).open('w') as f:subprocess.run([str(x)for x in cmd],cwd=cwd,env=env,stdout=f,stderr=subprocess.STDOUT,check=True)
-    py=work/'venv/bin/python'
-    if not py.exists():run([sys.executable,'-m','venv',work/'venv'],'python-environment',work)
-    dependencies=subprocess.run([py,'-c','import lz4.block,capstone,zbic'],capture_output=True)
-    if dependencies.returncode:run([py,'-m','pip','install','-r',GAME/'requirements.txt'],'python-dependencies',work)
+    run=step_runner(work,env,tree)
+    py=tools_python(work,run)
     extracted=tree/'extracted/oot';index=extracted/'romfs/index.json'
     expected=json.loads((GAME/'assets/expected-v131072.json').read_text())
     if source.is_file():run([py,'scripts/import_nup.py',source,'--output',extracted],'import-original-nup')
@@ -1010,7 +1208,9 @@ def build(args, source):
             except (subprocess.CalledProcessError,ValueError) as e:
                 print(f'RomFS: the game library image {library} is not this dump\'s ({e}): packing the folder',flush=True)
                 shutil.rmtree(extracted,ignore_errors=True);library=None
-        if not library:run([py,'scripts/import_dump.py',source,'--output',extracted,'--update','131072'],'import-original-dump')
+        if not library:
+            shutil.rmtree(extracted/'exefs',ignore_errors=True)   # of an import that was stopped after its code: import_dump.py would refuse
+            run([py,'scripts/import_dump.py',source,'--output',extracted,'--update','131072'],'import-original-dump')
     code=extracted/'exefs'
     for name,digest in expected['exefs_sha256'].items():
         if sha(code/name)!=digest:raise ValueError('unsupported or damaged original ExeFS: '+name)
@@ -1023,24 +1223,8 @@ def build(args, source):
         if not folder.is_dir():raise ValueError('directory metadata missing from original dump')
         rom['directories']=sorted(str(p.relative_to(folder))for p in folder.rglob('*')if p.is_dir());index.write_text(json.dumps(rom)+'\n')
     run([py,'scripts/prepare_modules.py',code,'--output',extracted/'elf'],'verify-original-modules')
-    rewritten=tree/'rewritten/oot';rewritten.mkdir(parents=True,exist_ok=True)
-    merged=merge_mod_code(tree,mod,run,py) if mod else None
-    if not merged:(rewritten/MOD_EDITS).unlink(missing_ok=True);(tree/MOD_REPORT).unlink(missing_ok=True)   # retail main
-    def rewrite(name):
-        modded=merged is not None and name=='main'
-        source=tree/MOD_MAIN if modded else code/name
-        target=rewritten/(name+'.patched.bin');want=merged['rewritten_main_sha256'] if modded else expected['rewritten_sha256'].get(target.name)
-        if not want or not target.exists() or sha(target)!=want:run([py,'third_party/d2r/patch_nso.py',source,rewritten,name],'rewrite-'+name)
-        run([py,'third_party/d2r/structck.py',rewritten,name,source],'verify-rewrite-'+name)
-        if modded:merged['rewritten_main_sha256']=sha(target);(tree/MOD_REPORT).write_text(json.dumps(merged,indent=2)+'\n')   # the mod's bytes are bound by this hash
-        elif sha(target)!=want:raise ValueError('rewrite differs from verified rules: '+name)
-    with concurrent.futures.ThreadPoolExecutor(2)as pool:list(pool.map(rewrite,['main','subsdk0','sdk']))
-    if merged:write_mod_edits(rewritten/MOD_EDITS,merged)
-    hashes={str(p.relative_to(tree)):sha(p)for p in [*(code/n for n in ('main','subsdk0','sdk')),*(rewritten/(n+'.patched.bin')for n in ('main','subsdk0','sdk'))]}
-    report=tree/'analysis/oot-port/phase12-validation.json';report.parent.mkdir(parents=True,exist_ok=True)
-    report.write_text(json.dumps(dict(format=1,status='pass',rom_version='oot',module_file_sha256=hashes,
-                                      **({'mod_exefs':{k:merged[k]for k in('folder','folder_sha256','patches','edit_bytes','patched_main_sha256','rewritten_main_sha256','rewriter_sha256','notes')}}if merged else{})),indent=2)+'\n')
-    for script in ('prepare_runtime.py','prepare_romfs_backend.py'):run([py,'scripts/'+script,'--version','oot'],script[:-3])
+    code_steps(tree,mod,run,py)   # the code mods switched on merged into main, main rewritten and checked, the loader's tables
+    run([py,'scripts/prepare_romfs_backend.py','--version','oot'],'prepare_romfs_backend')
     print('shared fonts: '+prepare_fonts(tree/'extracted/firmware/shared-fonts',args.shared_fonts),flush=True)
     run([py,'scripts/prepare_shared_fonts.py','--version','oot'],'prepare-shared-fonts')
     install_translator(tree)
@@ -1050,7 +1234,7 @@ def build(args, source):
     icon_spec=GAME/'assets/app-icon-original.json'   # the dump has no Control data: an original icon (game name, colours), as Donkey Kong Bananza; never Nintendo's image (user 2026-12-01)
     if icon_spec.is_file():   # optional: an icon that cannot be drawn only costs the icon, never the build
      try:run([py,'scripts/extract_app_icon.py','--original',icon_spec,'--output','build/AppIcon.icns'],'app-icon')
-     except subprocess.CalledProcessError:print('   no app icon, the app gets the default one (logs/app-icon.log says why)',flush=True)
+     except ValueError:print('   no app icon, the app gets the default one (logs/app-icon.log says why)',flush=True)
     mode='full' if device else shader_mode()
     if mode=='none':print('Shaders are not bundled (OOT_BUNDLE_SHADERS=0): translated at first use',flush=True)
     else:

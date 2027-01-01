@@ -242,49 +242,8 @@ static void memory_init(void) {
  heap=low_space+HEAP_OFF;heap_file_backing();
  fprintf(stderr,"[totk] guest layout: alias %#llx+%#llx stack %#llx+%#llx heap %#llx (cap %#llx)\n",(unsigned long long)ALIAS_START,ALIAS_SIZE,(unsigned long long)STACK_START,STACK_SIZE,(unsigned long long)(uintptr_t)heap,HEAP_CAP);
 }
-/* Scoped stack moves: independent host backing, copy back on unmap.
- * Logical accounting is 4 KiB; Darwin protections are rounded to 16 KiB.
- * The leading/trailing partial source pages cannot be isolated on this host.
- */
 static pthread_mutex_t memory_lock=PTHREAD_MUTEX_INITIALIZER;
-typedef struct{uint64_t dst,src,size;} StackMap;static StackMap stack_maps[4096];static unsigned nstack_maps;
-static int overlaps(uint64_t a,uint64_t n,uint64_t b,uint64_t m){return a<b+m&&b<a+n;}
-static uint64_t stack_move(int unmap,uint64_t dst,uint64_t src,uint64_t size){
- if(!size||((dst|src|size)&4095))return 0xcc01;
- if(dst<STACK_START||size>STACK_SIZE||dst-STACK_START>STACK_SIZE-size)return 0xdc01;
- int inHeap=src>=(uintptr_t)heap&&size<=heap_size&&src-(uintptr_t)heap<=heap_size-size;
- uint64_t aliasStart=ALIAS_START;
- int inAlias=src>=aliasStart&&size<=ALIAS_SIZE&&src-aliasStart<=ALIAS_SIZE-size;
- int inModule=0;
- if(!inHeap&&!inAlias){
-  uint64_t b=0,s=0;unsigned st=0,pe=0,at=0;
-  /* FEFW's nn::os worker threads use a 16 KiB stack carved from main's BSS
-     (main+0x22a7xxx): MapMemory(dst, src, size) may source from module image
-     memory, not only the heap or alias pools. */
-  if(runtime_module_query(src,&b,&s,&st,&pe,&at)&&st&&st!=0x10)inModule=1;
- }
- if(!inHeap&&!inAlias&&!inModule)return 0xdc01;
- pthread_mutex_lock(&memory_lock);
- if(inAlias){unsigned first=(unsigned)((src-aliasStart)/4096);for(uint64_t i=0;i<size/4096;i++)if(!alias_pages[first+i]){pthread_mutex_unlock(&memory_lock);return 0xdc01;}}
-
- unsigned found=nstack_maps;for(unsigned i=0;i<nstack_maps;i++)if(stack_maps[i].dst==dst&&stack_maps[i].src==src&&stack_maps[i].size==size)found=i;
- uint64_t lo=dst&~0x3fffULL,hi=(dst+size+0x3fff)&~0x3fffULL;
- uint64_t slo=(src+0x3fff)&~0x3fffULL,shi=(src+size)&~0x3fffULL;
- if(unmap){
-  if(found==nstack_maps){pthread_mutex_unlock(&memory_lock);return 0xd401;}
-  if(shi>slo&&mprotect((void *)slo,shi-slo,PROT_READ|PROT_WRITE))runtime_fail("restore moved stack source");
-  memcpy((void *)src,(const void *)dst,size);stack_maps[found]=stack_maps[--nstack_maps];
-  for(uint64_t page=lo;page<hi;page+=0x4000){int used=0;for(unsigned i=0;i<nstack_maps;i++)if(overlaps(page,0x4000,stack_maps[i].dst,stack_maps[i].size))used=1;
-   if(!used&&mprotect((void *)page,0x4000,PROT_NONE))runtime_fail("decommit moved stack");}
- }else{
-  if(nstack_maps==4096){pthread_mutex_unlock(&memory_lock);return 0xd401;}
-  for(unsigned i=0;i<nstack_maps;i++)if(overlaps(dst,size,stack_maps[i].dst,stack_maps[i].size)||overlaps(src,size,stack_maps[i].src,stack_maps[i].size)){pthread_mutex_unlock(&memory_lock);return 0xdc01;}
-  if(mprotect((void *)lo,hi-lo,PROT_READ|PROT_WRITE))runtime_fail("commit moved stack");memcpy((void *)dst,(const void *)src,size);
-  if(shi>slo&&mprotect((void *)slo,shi-slo,PROT_NONE))runtime_fail("protect moved stack source");
-  stack_maps[nstack_maps++]=(StackMap){dst,src,size};
- }
- pthread_mutex_unlock(&memory_lock);return 0;
-}
+#include "stack_moves.h"   /* svcMapMemory, svcUnmapMemory: the stacks of the game's threads */
 static uint64_t alias_map(int unmap,uint64_t addr,uint64_t size){
  uint64_t start=ALIAS_START;
  if(!size||((addr|size)&4095))return 0xcc01;
@@ -437,9 +396,8 @@ static uint32_t observed_pages(uint64_t addr,uint64_t size){uint32_t r=((uint32_
     Cap that VAMM request to alias room (node reach after B7 + 256 MiB later), same formula as mk8d's
     OBS_STDALLOC_INIT gate. TOTK_STDALLOC_CAP overrides. Non-null addr heaps are left alone. */
  #define STDALLOC_LATER 0x10000000ull
- /* A zero-size StandardAllocator::Allocate returns this (SDK malloc semantics: valid pointer, not
-    NULL — see the hook below); the host allocator is never asked. */
- static unsigned char stdalloc_zero_block[64] __attribute__((aligned(16)));
+ /* A zero-size StandardAllocator::Allocate is rounded up to 1 byte inside observed_stdalloc_alloc
+    so the real CentralHeap returns a valid, unique, heap-owned pointer that Free/Reallocate accept. */
  static uint64_t stdalloc_size_cap(uint64_t size){
   const char *e=getenv("TOTK_STDALLOC_CAP");uint64_t reach=0x3e00000ull,cap;
   if(e&&*e)cap=strtoull(e,NULL,0);
@@ -464,26 +422,22 @@ static uint32_t observed_pages(uint64_t addr,uint64_t size){uint32_t r=((uint32_
  }
  static void *observed_stdalloc_alloc(void *self,uint64_t size,uint64_t align){
   if(trace_alloc())fprintf(stderr,"[totk] StandardAllocator::Allocate size=%llx align=%llx\n",(unsigned long long)size,(unsigned long long)align);
-  /* SDK malloc semantics: a zero-size allocation returns a valid, unique pointer, not NULL —
-     the game aborted in nnMain when the host allocator answered NULL for one. */
-  if(!size)return (void *)stdalloc_zero_block;
+  /* SDK malloc semantics: a zero-size allocation must return a valid, unique, heap-owned pointer
+     (not NULL and not a static host buffer outside CentralHeap, which trips CentralHeap::Free). */
+  if(!size)size=1;
   void *p=((void *(*)(void*,uint64_t,uint64_t))runtime_symbol("_ZN2nn3mem17StandardAllocator8AllocateEmm"))(self,size,align);
   if(!p)fprintf(stderr,"[totk] StandardAllocator::Allocate size=%llx align=%llx returned NULL\n",(unsigned long long)size,(unsigned long long)align);
   return p;
  }
- /* Probe: the sdk's own pthread_mutex_lock takes this path only when the caller's mutex is already
-    locked by some thread and its type is not recursive (sdk+0x171cbc b.ne 0x171d24, patched to bl the
-    nnmem_nlib_debug_break PLT stub, which this observer entry redirects here). Log the lock word and the
-    current guest thread's view of itself, then let the shim fall through to its EDEADLK (35) return. */
- __attribute__((naked)) static void *probe_x19(void){ __asm__ volatile("mov x0,x19\n\tret"); }   /* the shim's x19 still holds the mutex (0x171c94 mov x19,x0) */
- static void runtime_lock_probe(void *locked){
-  void *m=probe_x19();
-  extern pthread_key_t runtime_keys[8];
-  void *tls=pthread_getspecific(runtime_keys[1]),*tlr=pthread_getspecific(runtime_keys[2]);
-  uint32_t w4=m?*(volatile uint32_t *)((char *)m+4):0;
-  uint32_t t_tlr=tlr?*(uint32_t *)((char *)tlr+0x110):0xdead0000,t_tls=tls?*(uint32_t *)((char *)tls+0x110):0xdead0000;
-  fprintf(stderr,"[totk] lock-probe mutex=%p word4=%08x tls+110=%08x tlr+110=%08x islocked=%u\n",
-   m,w4,t_tls,t_tlr,(unsigned)(uintptr_t)locked);
+ /* Safe observer for nnmem_nlib_debug_break (sdk traps with udf #0x8002 on heap errors). Log the
+    argument and return address without dereferencing arbitrary registers, then return cleanly. */
+ static void observed_nlib_debug_break(const void *arg){
+  static int logged;
+  if(logged<16){
+   logged++;
+   void *lr=__builtin_return_address(0);
+   fprintf(stderr,"[totk] nnmem_nlib_debug_break(arg=%p) caller=%p\n",arg,lr);
+  }
  }
  /* Probe: which SystemEvents does the game poll, and what handle do they hold? TryWaitSystemEvent
     dispatches on [ev+0x28] (1 = kernel-event path, 2 = attached InterProcessEvent) and TryWaitInter
@@ -584,7 +538,7 @@ void *runtime_observer(const char *name) {
   {"_ZN2nn3mem17StandardAllocator10InitializeEPvmb",observed_stdalloc_init_pvmb},
   {"_ZN2nn3mem17StandardAllocator10InitializeEPvm",observed_stdalloc_init_pvm},
   {"_ZN2nn3mem17StandardAllocator8AllocateEmm",observed_stdalloc_alloc},
-  {"nnmem_nlib_debug_break",runtime_lock_probe},
+  {"nnmem_nlib_debug_break",observed_nlib_debug_break},
   {"_ZN2nn2os18TryWaitSystemEventEPNS0_15SystemEventTypeE",observed_try_wait_system_event},
   {"_ZN2nn6fontll18ScalableFontEngine10InitializeEPvj",observed_font_init},
  {"_ZN2nn6fontll18ScalableFontEngineC1Ev",observed_font_ctor},
@@ -621,7 +575,7 @@ void *runtime_override(const char *name) {
  void *opusms=runtime_ns2_opus_ms_override(name);if(opusms)return opusms;
  void *offline=runtime_offline_override(name);if(offline)return offline;
  #endif
- void *input=runtime_input_override(name);if(input)return input;void *font=runtime_font_override(name);if(font)return font;void *codec=runtime_codec_override(name);if(codec)return codec;void *movie=runtime_movie_override(name);if(movie)return movie;void *clock=runtime_time_override(name);if(clock)return clock;void *applet=runtime_applet_override(name);if(applet)return applet;void *swkbd=runtime_swkbd_override(name);if(swkbd)return swkbd;void *account=runtime_account_override(name);if(account)return account;void *fs=runtime_fs_override(name);if(fs)return fs;void *front=runtime_front_override(name);return front?front:runtime_gfx_override(name);
+ void *input=runtime_input_override(name);if(input)return input;void *font=runtime_font_override(name);if(font)return font;void *codec=runtime_codec_override(name);if(codec)return codec;void *movie=runtime_movie_override(name);if(movie)return movie;void *clock=runtime_time_override(name);if(clock)return clock;void *applet=runtime_applet_override(name);if(applet)return applet;void *swkbd=runtime_swkbd_override(name);if(swkbd)return swkbd;void *account=runtime_account_override(name);if(account)return account;void *fs=runtime_fs_override(name);if(fs)return fs;void *front=runtime_front_override(name);if(front)return front;void *gfx=runtime_gfx_override(name);return gfx?gfx:runtime_page_override(name);
 }
 void runtime_core_checkpoint(void);
 #ifdef GAME_BOTW
@@ -718,13 +672,7 @@ uint64_t runtime_svc(unsigned num,uint64_t *r,const char *module,uint64_t offset
    while(low>0&&alias_pages[low-1]==allocated)low--;while(high<sizeof(alias_pages)&&alias_pages[high]==allocated)high++;
    base=ALIAS_START+(uint64_t)low*4096;size=(uint64_t)(high-low)*4096;state=allocated?5:0;perm=allocated?3:0;
   }
-  for(unsigned i=0;i<nstack_maps;i++){
-   StackMap *m=&stack_maps[i];uint64_t end=m->dst+m->size,send=m->src+m->size;
-   if(addr>=m->dst&&addr<end){base=m->dst;size=m->size;state=0xb;perm=3;break;}
-   if(addr>=m->src&&addr<send){base=m->src;size=m->size;state=5;perm=0;attr=4;break;}
-   if(state==0){uint64_t oldEnd=base+size;if(end<=addr&&end>base)base=end;if(m->dst>addr&&m->dst<oldEnd)oldEnd=m->dst;size=oldEnd-base;}
-   else if(state==5){uint64_t oldEnd=base+size;if(send<=addr&&send>base)base=send;if(m->src>addr&&m->src<oldEnd)oldEnd=m->src;size=oldEnd-base;}
-  }pthread_mutex_unlock(&memory_lock);
+  stack_query(addr,&base,&size,&state,&perm,&attr);pthread_mutex_unlock(&memory_lock);
   struct {uint64_t base,size;uint32_t state,attr,perm,ipc,device,pad;} info={base,size,state,attr,perm,0,0,0};
   if(qm_dbg)fprintf(stderr,"[qm] %#llx -> base %#llx size %#llx state %u perm %u attr %u\n",(unsigned long long)addr,(unsigned long long)info.base,(unsigned long long)info.size,info.state,info.perm,info.attr);
   if(r[0])memcpy((void *)(uintptr_t)r[0],&info,sizeof(info));r[0]=0;r[1]=0;return 0;

@@ -1,7 +1,8 @@
 /* Sharp UI art from a high-res texture pack, for every game built with MNG_UI_PACK (UI_PACK_* in nvn_obj.h; included at
-   the end of nvn_mtl.m; the guard is on for a Mac build of a Switch 1 game and off for Switch 2 games and iOS;
-   -DMNG_UI_PACK=0 turns it off). The pack is per game (key lists exist for Breath of the Wild 1.9.0 and 1.6.0 and for
-   Tears of the Kingdom 1.4.3); a game with no pack folder pays one directory scan.
+   the end of nvn_mtl.m; the guard is on for a Mac build of a Switch 1 game or Tears of the Kingdom NS2 and off for other
+   Switch 2 games and iOS; -DMNG_UI_PACK=0 turns it off). The pack is per game (key lists exist for Breath of the Wild
+   1.9.0 and 1.6.0, Tears of the Kingdom 1.4.3 and Tears of the Kingdom NS2); a game with no pack folder pays one
+   directory scan.
 
    The UI's small textures (48x48 and 72x72 masks, colour icons) are magnified about 2x at 3456x1944 with linear
    filtering, which blurs their one-texel anti-aliased edges. The pack holds larger copies (the game's masks traced into
@@ -119,6 +120,15 @@ static uint8_t *tp_load(NSString *path, int cls, uint32_t w, uint32_t h, uint32_
     return out;
 }
 
+/* a finalized texture's copy that stays after its submission: Breath of the Wild's, while a recording names it (botw_dead_keep) */
+static int tp_kept(uint64_t serial) {
+#ifdef GAME_BOTW
+    extern int dm_nvn_pin_has_serial(uint64_t serial);
+    return dm_nvn_pin_has_serial(serial);
+#else
+    (void)serial; return 0;
+#endif
+}
 /* nvn_mtl.m tex_mtl, after a first upload or a re-upload of a mirrored texture (replay thread) */
 void ui_pack_uploaded(void *pk_, const tex_t *t) {
     if (g_ui_pack < 0) tp_setup();
@@ -132,6 +142,9 @@ void ui_pack_uploaded(void *pk_, const tex_t *t) {
     if (!g_tp_index) return;
     NSString *key = tp_key(pk, t);
     if (![g_tp_index containsObject:key]) return;
+    /* A finalized texture's copy is made again for every submission and dropped after it (dead_put_flush). Its decode could
+       only be used until then, and the queued block would keep the copy alive: in an open menu, thousands a minute. */
+    if (serial_is_dead(t->serial) && !tp_kept(t->serial)) return;
     g_tp_matched++;
     NSString *path = [[g_tp_dir stringByAppendingPathComponent:key] stringByAppendingPathExtension:@"png"];
     int cls = pk->tp_cls; uint32_t w = t->d.width, h = t->d.height; uint64_t ser = t->serial;

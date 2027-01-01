@@ -84,7 +84,7 @@ class Plan(unittest.TestCase):
     def test_a_switch_2_app_takes_the_express_update_like_the_others(self):
         # Bananza and Pokopia were told "only the normal update" without a look (user 2026-11-12: "为什么要完整打包？"); they
         # are judged by the same checks as Tears of the Kingdom: their game data, modules and seed
-        for version in ('dkb', 'pkp'):
+        for version in ('dkb', 'pkp', 'splr'):
             with tempfile.TemporaryDirectory() as tmp, \
                     mock.patch.object(update_runtime, 'check_game_data'), mock.patch.object(update_runtime, 'check_rewriter'), \
                     mock.patch.object(update_runtime, 'check_seed_chain', return_value=False):
@@ -99,6 +99,15 @@ class Plan(unittest.TestCase):
                 mock.patch.object(update_runtime, 'check_work_files'):
             out, _ = self.switch_2_app(tmp, 'dkb')
             self.assertEqual(update_runtime.plan(out)['kind'], 'fast')
+
+    def test_an_old_app_without_game_data_and_with_an_old_seed_takes_the_fast_update(self):
+        """Reports 2048 and 2049 (2026-12-28): an app of translation chain v8, from before the game data folder, was given
+        the express update, which then refused its seed."""
+        for stale, kind in ((True, 'fast'), (False, 'express')):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(update_runtime, 'check_seed_chain', return_value=stale):
+                out, work = self.switch_2_app(tmp, 'pkp', data=False)
+                (work / 'totk/extracted/pkp').mkdir(parents=True)
+                self.assertEqual(update_runtime.plan(out)['kind'], kind)
 
     def test_a_switch_2_app_without_its_game_data_says_what_is_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -138,6 +147,8 @@ class SwitchTwoSeed(unittest.TestCase):
             update_runtime.make_seed(Path('/tree'), Path('/work'), 'dkb', 'dkb', Path('/logs'), {})
         self.assertEqual(calls, ['ns2', 'libs', 'warm'])
         self.assertTrue(update_runtime.seed_after_runtime('pkp'))
+        self.assertTrue(update_runtime.seed_after_runtime('splr'))
+        self.assertEqual(build_app.ns2_game('splr')['depth_mode'], 'minus-w')
         self.assertFalse(update_runtime.seed_after_runtime('totk') or update_runtime.seed_after_runtime('botw'))
 
 

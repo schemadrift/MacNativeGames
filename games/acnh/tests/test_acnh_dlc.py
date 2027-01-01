@@ -10,6 +10,9 @@ import unittest
 from unittest.mock import patch
 
 from games.acnh.tools import prepare_dlc
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tests'))
+from game_build import game_define  # noqa: E402  the game's own macros, as its Makefile passes (unification)
 
 GAME = Path(__file__).resolve().parents[1]
 
@@ -100,6 +103,16 @@ int main(int argc,char **argv) {
     if (runtime_dlc_entry_type(&type,"one:/") || type || runtime_dlc_entry_type(&type,"one:/dir/") || type) return 12;
     if (runtime_dlc_entry_type(&type,"one:/dir/value") || type!=1 || !runtime_dlc_entry_type(&type,"one:/absent")) return 13;
     if (runtime_dlc_directory("one:/dir",3,child,NULL) || children!=1) return 14;
+    {   /* the paths games join by hand, read as the console reads them (shared/runtime/fs_path.h) */
+        static const char *const same[]={"one://dir//value","one:/dir/../dir/./value","one:\\dir\\value","one:/dir/value/"};
+        for (int i=0;i<4;i++) {
+            if (runtime_dlc_open(&fd,&base,&size,same[i],1) || base!=1 || size!=3) return 40+i; close(fd);
+            if (runtime_dlc_entry_type(&type,same[i]) || type!=1) return 50+i;
+        }
+        children=0; if (runtime_dlc_directory("one://dir//",3,child,NULL) || children!=1) return 16;
+        if (runtime_dlc_entry_type(&type,"one:/dir/..") || type || !runtime_dlc_open(&fd,&base,&size,"one:/dir/../../two",1)) return 17;
+        if (!runtime_dlc_open(&fd,&base,&size,"one:dir/value",1) || !runtime_dlc_open(&fd,&base,&size,"one:/",1)) return 18;
+    }
     if (!runtime_dlc_unmount("one") || runtime_dlc_owns("one:/") || runtime_dlc_unmount("one")) return 15;
     return 0;
 }
@@ -115,7 +128,7 @@ int main(int argc,char **argv) {
                 f'static const DlcImage dlc_images[]={{{{300,"first",5,"{sha1}",first,1}},{{1000,"second",5,"{sha2}",second,1}}}};\n')
             probe, binary = root / 'probe.c', root / 'probe'
             probe.write_text(source)
-            build = subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+            build = subprocess.run(['xcrun', 'clang', *game_define('acnh'), '-std=c11', '-Wall', '-Wextra', '-Werror',
                 '-Wno-deprecated-declarations', '-I', str(root), '-I', str(GAME / 'runtime'),
                 str(probe), str(GAME / 'runtime/dlc.c'), '-o', str(binary)], capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stderr)
@@ -143,6 +156,29 @@ int main(int argc,char **argv) {
             self.assertEqual(missing.returncode, 77)
             self.assertIn('image missing', missing.stderr)
 
+    def test_a_package_it_cannot_take_is_named_with_the_reason(self):
+        """The site's report 1942 said "Unknown or duplicate DLC package" of a package it did not name."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            packages = [root / 'one.nsp', root / 'two.nsp']
+            for package in packages:
+                package.write_bytes(b'x')
+            title = prepare_dlc.pins()['entries'][0]['title_id']
+
+            def stopped(title_id, sources):
+                with patch.object(prepare_dlc, 'load_keys', return_value={}), \
+                        patch.object(prepare_dlc, 'verified_file', return_value='0' * 64), \
+                        patch.object(prepare_dlc, 'container_entries', return_value=('nsp', [])), \
+                        patch.object(prepare_dlc, 'nca_inventory', return_value=[(dict(title_id=title_id, content_type=t), b'') for t in (1, 5)]), \
+                        patch.object(prepare_dlc, 'common_tickets', return_value={}), \
+                        patch.object(prepare_dlc, 'verified_cnmt', side_effect=lambda *_: dict(
+                            application_id=prepare_dlc.pins()['title_id'], cnmt_version_raw=prepare_dlc.pins()['entries'][0]['version_raw'])), \
+                        self.assertRaises(ValueError) as error:
+                    prepare_dlc.prepare(sources, root / 'keys', root / 'out')
+                return str(error.exception)
+            self.assertRegex(stopped('0100000000000000', packages[:1]), r'^one\.nsp is not one of the add-ons .*' + title)
+            self.assertEqual(stopped(title, packages), f'two.nsp is the add-on {title} a second time: choose it once')
+
     def test_build_without_dlc_keeps_an_empty_list(self):
         source = r'''
 #include "runtime.h"
@@ -161,7 +197,7 @@ int main(void) {
             root = Path(temporary); probe = root / 'empty.c'; binary = root / 'empty'
             probe.write_text(source)
             (root / 'dlc_config.h').write_text('#define ACNH_DLC_COUNT 0\n#define ACNH_DLC_MARKER "MNG_ACNH_DLC:none"\n')
-            build = subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+            build = subprocess.run(['xcrun', 'clang', *game_define('acnh'), '-std=c11', '-Wall', '-Wextra', '-Werror',
                 '-Wno-deprecated-declarations', '-I', str(root), '-I', str(GAME / 'runtime'),
                 str(probe), str(GAME / 'runtime/dlc.c'), '-o', str(binary)], capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stderr)

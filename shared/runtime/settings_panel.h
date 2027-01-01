@@ -13,11 +13,23 @@
      SETTINGS_HAS_EFFECTS   the Effects page and its Reset to defaults (the game's settings_effects_reset)
      SETTINGS_HAS_BOARD     the 排行榜 page (board_tab.h, board_upload.h) and the board's code in 访问主页
      SETTINGS_HAS_SHOTS     the 截图分享 page (shot_tab.h, shot_upload.h) and its screenshot folder chooser
+     SETTINGS_HAS_CHEATS    the 金手指 page (cheat_tab.h): Atmosphère cheat files run by the game's engine (runtime_cheats_*);
+                            SETTINGS_CHEATS_SOURCE, a printf format of the build id, is where 下载 fetches the file
+     SETTINGS_HAS_CHARACTERS the 角色替换 page (character_tab.h): character and model mods from GameBanana
+                            (SETTINGS_GAMEBANANA_GAME, its game id), installed with the Launcher's mod tool
+     SETTINGS_HAS_MODELS    the 模型选择 page: the game's rows (settings_game.h; Ocarina of Time: be any character of the
+                            OoT Character Select mod, swapped in the field at once)
+     SETTINGS_HAS_CLARITY   the 画面清晰度 page: the game's rows (settings_game.h; Tears of the Kingdom 1.4.3 on the Mac:
+                            lighter fog, sky haze and bloom, made from the player's game files, applied with a restart)
+     SETTINGS_HAS_BLUEPRINTS the 蓝图 page (games/totk/runtime/blueprint_tab.h; Tears of the Kingdom 1.4.3 on the Mac):
+                            the newest save's Autobuild history, each entry shared to the site on request, and a blueprint
+                            file (.cai) put into that history with a restart (settings_blueprints.h)
      SETTINGS_HAS_VR        the VR page while VR is on (zeldaVR), and the panel in the headset
      SETTINGS_HAS_AA_ROWS   effects rows that follow the anti-aliasing method: the panel is made again in place (the game's
                             settings_aa_rebuild, Tears of the Kingdom 1.4.3)
      SETTINGS_HAS_CONTRIB   the 着色器贡献 page (contrib_tab.h); unset is 1, every game had it before this switch. A game
-                            whose shaders have no list to contribute to sets 0 (Animal Crossing): no tab, no contrib_tab.h
+                            whose shaders have no list to contribute to sets 0 (Echoes of Wisdom, Luigi's Mansion 3; Animal
+                            Crossing until 2026-12-10): no tab, no contrib_tab.h
      SETTINGS_GAME_VERSION  the version the bottom-left corner shows (TOTK_GAME_VERSION unless the game sets it)
      SETTINGS_PANEL_ALPHA   1: the panel's colour solid; else (0.9 unless the game sets it) glass, the game behind blurred
    A page the game does not have has no tab, and L1 / R1 skip it; every page keeps its SETTINGS_PAGE_* number all the same
@@ -69,9 +81,11 @@ static inline int settings_read_number(const char *name, double lo, double hi, d
 /* The pages, in tab order. A page added here is counted in perPage (the panel height), given its tab, and its rows a
    SETTINGS_PAGE_* in the game's settings_rows. VR (zeldaVR) is last and only there while VR is on (settings_pages); a page
    the game does not have (its SETTINGS_HAS_*) has no tab (settings_page_present). */
-enum { SETTINGS_PAGE_DISPLAY, SETTINGS_PAGE_INPUT, SETTINGS_PAGE_USERS, SETTINGS_PAGE_EFFECTS, SETTINGS_PAGE_BINDINGS, SETTINGS_PAGE_CONTRIB, SETTINGS_PAGE_BOARD, SETTINGS_PAGE_SHOTS, SETTINGS_PAGE_OCARINA, SETTINGS_PAGE_VR, SETTINGS_PAGES };
+enum { SETTINGS_PAGE_DISPLAY, SETTINGS_PAGE_INPUT, SETTINGS_PAGE_USERS, SETTINGS_PAGE_EFFECTS, SETTINGS_PAGE_BINDINGS, SETTINGS_PAGE_CONTRIB, SETTINGS_PAGE_BOARD, SETTINGS_PAGE_SHOTS, SETTINGS_PAGE_CHEATS, SETTINGS_PAGE_CHARACTERS, SETTINGS_PAGE_MODELS, SETTINGS_PAGE_OCARINA, SETTINGS_PAGE_CLARITY, SETTINGS_PAGE_BLUEPRINTS, SETTINGS_PAGE_TRAVEL, SETTINGS_PAGE_MMD, SETTINGS_PAGE_VR, SETTINGS_PAGES };
 static void settings_refresh_all(void);
 static void settings_rebuild(void);
+static void settings_rebuild_in_place(void);       /* the controller stays on its row */
+static void settings_open_page(NSInteger page);    /* opened on that page, or turned to it */
 static void settings_pointer_used(void);
 @interface TOTKSettingRow:NSObject
 @property(copy) NSString *title;
@@ -83,12 +97,15 @@ static void settings_pointer_used(void);
 @property(copy) NSString *(^text)(void);         /* a fixed text value beside a button, no picker (the screenshot folder) */
 @property BOOL fullWidthText;                  /* a single status line across the whole row */
 @property(copy) NSString *buttonTitle;           /* the button at the row's end (with text) */
+@property(copy) NSString *(^buttonText)(void);    /* that button's title when it changes (refresh); nil: buttonTitle */
 @property(copy) void (^buttonAction)(void);
 @property int sliderMin, sliderMax;              /* a slider when sliderMax > sliderMin */
 @property BOOL stops;                            /* with choices / values: a slider that rests on the labelled choices, applied on release (settings_stops) */
 @property(copy) BOOL (^enabled)(void);           /* nil: always; NO greys the control out (refresh) and the controller skips it */
 @property NSInteger page;                        /* SETTINGS_PAGE_DISPLAY, _INPUT, _EFFECTS or _VR */
-@property(strong) NSControl *control;
+@property(strong) NSControl *control;           /* may be supplied by the game for a custom row */
+@property NSUInteger extraRows;               /* extra vertical slots for a diagram, still one controller target */
+@property BOOL scrolls;                       /* shown for a while: its page scrolls for it, the other rows keep their size */
 @property(strong) NSTextField *valueLabel;       /* a slider's value */
 @property(strong) NSTextField *textLabel;        /* the field showing text() */
 -(BOOL)slider;
@@ -114,6 +131,9 @@ static void settings_pointer_used(void);
 -(void)refresh{
  if(self.text){NSString *t=self.text();
   if(![self.textLabel.stringValue isEqualToString:t]){self.textLabel.stringValue=t;self.textLabel.toolTip=t;}
+  if(self.buttonText&&[self.control isKindOfClass:NSButton.class]&&!self.control.hidden){NSButton *b=(NSButton *)self.control;NSString *title=self.buttonText();
+   if(![b.title isEqualToString:title]){CGFloat right=NSMaxX(b.frame);b.title=title;[b sizeToFit];
+    b.frame=NSMakeRect(right-b.frame.size.width,b.frame.origin.y,b.frame.size.width,b.frame.size.height);}}
   if(self.fullWidthText){static NSFont *measureFont;   /* made once; a nil one is made again and skips the measure (hud_text_style in hud_box.h) */
    if(!measureFont)measureFont=[NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
    CGFloat width=measureFont?[t sizeWithAttributes:@{NSFontAttributeName:measureFont}].width:0;
@@ -133,6 +153,21 @@ static void settings_pointer_used(void);
 }
 @end
 
+/* Tilt mode (shared/runtime/gamepad.m, shared/runtime/motion_fusion.c): optional controller tilt emulation for
+   motion-control puzzles on pads without a gyroscope. Weakly defined here so games and probes that do not build tilt
+   mode link cleanly with zero tilt UI. */
+#ifndef SETTINGS_TILT_HOOKS
+__attribute__((weak)) int runtime_tilt_available(void) { return 0; }
+__attribute__((weak)) int runtime_tilt_allowed(void) { return 0; }
+__attribute__((weak)) int runtime_tilt_speed(void) { return 60; }
+__attribute__((weak)) void runtime_tilt_speed_set(int speed) { (void)speed; }
+__attribute__((weak)) int runtime_tilt_invert(void) { return 0; }
+__attribute__((weak)) void runtime_tilt_invert_set(int invert) { (void)invert; }
+#endif
+/* Invert bitmasks matching TILT_INVERT_* in shared/runtime/gyro_tilt.h (kept header-free so games without gyro_tilt.h
+   compile cleanly without an extra symlink). */
+enum { SETTINGS_TILT_INVERT_LX = 1, SETTINGS_TILT_INVERT_LY = 2, SETTINGS_TILT_INVERT_RX = 4, SETTINGS_TILT_INVERT_ALL = 7 };
+
 static NSString *settings_text(const char *zh, const char *en) { return @(TOTK_UI(zh, en)); }
 static TOTKSettingRow *settings_row(NSString *title, NSArray<NSString *> *choices, NSArray<NSNumber *> *values,
                                     int (^get)(void), void (^set)(int)) {
@@ -148,6 +183,35 @@ static TOTKSettingRow *settings_fixed(NSString *title, NSString *value) {
  return settings_row(title,@[value],@[@0],^int{return 0;},nil);
 }
 static NSString *settings_on_off(int on) { return on?settings_text("开","On"):settings_text("关","Off"); }
+/* Tilt mode's two menus on the key bindings page under the controller (rebased from PR #1354 by @liafonx): top speed
+   (60/90/180/360 deg/s) and reversed stick axis (off/all/lx/ly/rx), saved in tilt.txt and in force at the next tick. */
+static NSArray<TOTKSettingRow *> *settings_tilt_rows(void) {
+ if(!runtime_tilt_available())return @[];
+ TOTKSettingRow *speed=settings_row(settings_text("倾斜速度","Tilt speed"),
+  @[settings_text("60°/秒（默认）","60°/s (default)"),settings_text("90°/秒","90°/s"),settings_text("180°/秒","180°/s"),settings_text("360°/秒","360°/s")],
+  @[@60,@90,@180,@360],^int{return runtime_tilt_speed();},^(int v){runtime_tilt_speed_set(v);});
+ TOTKSettingRow *invert=settings_row(settings_text("反转倾斜","Reverse tilt"),
+  @[settings_on_off(0),settings_text("全部","All"),settings_text("左摇杆左右","Left stick left / right"),
+    settings_text("左摇杆上下","Left stick up / down"),settings_text("右摇杆左右","Right stick left / right")],
+  @[@0,@(SETTINGS_TILT_INVERT_ALL),@(SETTINGS_TILT_INVERT_LX),@(SETTINGS_TILT_INVERT_LY),@(SETTINGS_TILT_INVERT_RX)],
+  ^int{return runtime_tilt_invert();},^(int v){runtime_tilt_invert_set(v);});
+ speed.page=SETTINGS_PAGE_BINDINGS;invert.page=SETTINGS_PAGE_BINDINGS;
+ return @[speed,invert];
+}
+#if TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
+#include "switch2_pro.h"
+/* The Switch 2 Pro Controller over Bluetooth: its switch and, while one is connected, how often it reports. */
+static void settings_switch2_pro_rows(NSMutableArray<TOTKSettingRow *> *rows) {
+ NSString *title=settings_text("Switch 2 Pro 手柄（重启生效）","Switch 2 Pro Controller (next launch)");
+ if(getenv("DM_SW2"))[rows addObject:settings_fixed(title,settings_on_off(switch2_pro_enabled()))];
+ else [rows addObject:settings_row(title,nil,nil,^int{return switch2_pro_enabled();},
+    ^(int v){settings_save_int("switch2-pro.txt",!!v,"Switch 2 Pro Controller");})];
+ if(switch2_pro_connected()){
+  unsigned iv=switch2_pro_interval_ms();
+  [rows addObject:settings_fixed(@"Switch 2 Pro",iv?[NSString stringWithFormat:@"%u ms / %.1f Hz",iv,1000.0/iv]:settings_text("已连接","Connected"))];
+ }
+}
+#endif
 
 /* Helpers a game may leave unused (unused: no warning for a game without such a row, Animal Crossing). */
 __attribute__((unused)) static NSString *settings_ratio_text(float r) {
@@ -178,6 +242,19 @@ __attribute__((unused)) static TOTKSettingRow *settings_gain_row(void) {
  NSMutableArray<NSString *> *choices=[NSMutableArray array];for(NSNumber *v in values)[choices addObject:text(v.intValue)];
  return settings_row(t,choices,values,^int{return settings_gain_now();},^(int v){runtime_rumble_gain_set(v/1000.0f);});
 }
+#ifdef RUNTIME_L2_DEADZONE
+/* L2's dead zone in percent of its travel, and the one in force when l2-deadzone.txt holds another. */
+static TOTKSettingRow *settings_l2_row(void) {
+ NSString *t=settings_text("L2（ZL）死区","L2 (ZL) deadzone");
+ int now=runtime_l2_deadzone();
+ NSString *(^text)(int)=^NSString *(int v){return v?[NSString stringWithFormat:@"%d%%",v]:settings_text("关","Off");};
+ if(runtime_l2_deadzone_locked())return settings_fixed(t,text(now));
+ NSMutableArray<NSNumber *> *values=[@[@0,@5,@10,@15,@20,@30] mutableCopy];
+ if(![values containsObject:@(now)]){[values addObject:@(now)];[values sortUsingSelector:@selector(compare:)];}
+ NSMutableArray<NSString *> *choices=[NSMutableArray array];for(NSNumber *v in values)[choices addObject:text(v.intValue)];
+ return settings_row(t,choices,values,^int{return runtime_l2_deadzone();},^(int v){runtime_l2_deadzone_set(v);});
+}
+#endif
 /* Mouse mode's sensitivity: a slider from 1 to 100 (50: 20 points of movement turn the camera at full speed). */
 __attribute__((unused)) static TOTKSettingRow *settings_sensitivity_row(void) {
  NSString *t=settings_text("鼠标灵敏度","Mouse sensitivity");
@@ -227,11 +304,42 @@ enum { SETTINGS_BIND_PANEL = 100 };
 #ifndef SETTINGS_HAS_VR
 #define SETTINGS_HAS_VR 0
 #endif
+#ifndef SETTINGS_HAS_CHEATS
+#define SETTINGS_HAS_CHEATS 0
+#endif
+#ifndef SETTINGS_HAS_CHARACTERS
+#define SETTINGS_HAS_CHARACTERS 0
+#endif
+#ifndef SETTINGS_HAS_MMD
+#define SETTINGS_HAS_MMD 0   /* the 换模型 page (games/totk/runtime/mmd_tab.h) */
+#endif
+#ifndef SETTINGS_SHOW_MMD
+/* The 换模型 tab is hidden (user 2026-12-09: "隐藏 设置 里的 原神 tab， 提交 push"): its conversion is a tool on the
+   maintainer's Mac only. 1 shows it again. */
+#define SETTINGS_SHOW_MMD 0
+#endif
+#ifndef SETTINGS_SHOW_CHARACTERS
+/* The 角色替换 tab is hidden (user 2026-12-06: "先 隐藏 角色替换 tab吧 太难用了 每次安装完 还有很多条件 不是立刻就能看到
+   效果"): the page is still made and tested (character_tab.h), it is only not among the tabs. 1 shows it again. */
+#define SETTINGS_SHOW_CHARACTERS 0
+#endif
+#ifndef SETTINGS_HAS_TRAVEL
+#define SETTINGS_HAS_TRAVEL 0   /* the 瞬移 page (settings_game.h rows; Ocarina of Time on the Mac: Fast Travel installed with one press) */
+#endif
+#ifndef SETTINGS_HAS_MODELS
+#define SETTINGS_HAS_MODELS 0   /* the 模型选择 page (settings_game.h rows; Ocarina of Time on the Mac) */
+#endif
 #ifndef SETTINGS_HAS_AA_ROWS
 #define SETTINGS_HAS_AA_ROWS 0
 #endif
 #ifndef SETTINGS_HAS_OCARINA
 #define SETTINGS_HAS_OCARINA 0   /* the 陶笛 page: songs played into the game's microphone (Ocarina of Time on the Mac) */
+#endif
+#ifndef SETTINGS_HAS_CLARITY
+#define SETTINGS_HAS_CLARITY 0   /* the 画面清晰度 page (settings_game.h rows; Tears of the Kingdom 1.4.3 on the Mac) */
+#endif
+#ifndef SETTINGS_HAS_BLUEPRINTS
+#define SETTINGS_HAS_BLUEPRINTS 0   /* the 蓝图 page (blueprint_tab.h; Tears of the Kingdom 1.4.3 on the Mac) */
 #endif
 #ifndef SETTINGS_HAS_CONTRIB
 #define SETTINGS_HAS_CONTRIB 1
@@ -262,8 +370,15 @@ static BOOL settings_page_present(NSInteger page) {
   case SETTINGS_PAGE_EFFECTS:return SETTINGS_HAS_EFFECTS;
   case SETTINGS_PAGE_BOARD:return SETTINGS_HAS_BOARD;
   case SETTINGS_PAGE_SHOTS:return SETTINGS_HAS_SHOTS;
+  case SETTINGS_PAGE_CHEATS:return SETTINGS_HAS_CHEATS;
+  case SETTINGS_PAGE_CHARACTERS:return SETTINGS_HAS_CHARACTERS&&SETTINGS_SHOW_CHARACTERS;
+  case SETTINGS_PAGE_MODELS:return SETTINGS_HAS_MODELS;
   case SETTINGS_PAGE_CONTRIB:return SETTINGS_HAS_CONTRIB;
   case SETTINGS_PAGE_OCARINA:return SETTINGS_HAS_OCARINA;
+  case SETTINGS_PAGE_CLARITY:return SETTINGS_HAS_CLARITY;
+  case SETTINGS_PAGE_BLUEPRINTS:return SETTINGS_HAS_BLUEPRINTS;
+  case SETTINGS_PAGE_TRAVEL:return SETTINGS_HAS_TRAVEL;
+  case SETTINGS_PAGE_MMD:return SETTINGS_HAS_MMD&&SETTINGS_SHOW_MMD;
 #if SETTINGS_HAS_VR
   case SETTINGS_PAGE_VR:return vr_enabled()!=0;
 #else
@@ -341,14 +456,15 @@ static NSString *settings_pad_button(int physical, int family) {
 /* The controller's way to the settings panel, as the key bindings show it. */
 static NSString *settings_panel_pad_text(int family) {
  int b=runtime_gamepad_settings_button();
+ if(b==CONTROLLER_SETTINGS_NONE)return @"—";
  if(b>=0)return settings_pad_button(b,family);
  return [NSString stringWithFormat:@"%@ + %@",settings_pad_button(4,family),settings_pad_button(5,family)];
 }
-/* The controller's screenshot button, as the key bindings show it: the button and how long it is held, or none. */
+/* The controller's screenshot button, as the key bindings show it: held 3 s. */
 static NSString *settings_shot_pad_text(int family) {
  int b=runtime_gamepad_screenshot_button();
  if(b<0)return @"—";
- return [NSString stringWithFormat:@(TOTK_UI("%@ 长按 %d 秒","%@ held %d s")),settings_pad_button(b,family),CONTROLLER_SCREENSHOT_HOLD_MS/1000];
+ return [NSString stringWithFormat:@(TOTK_UI("%@（长按 %d 秒）","%@ (hold %d s)")),settings_pad_button(b,family),CONTROLLER_SCREENSHOT_HOLD_MS/1000];
 }
 static NSString *settings_pad_text(int action, const uint16_t *map, int family) {
  if(action==KEYMAP_SCREENSHOT)return settings_shot_pad_text(family);
@@ -359,6 +475,7 @@ static NSString *settings_pad_text(int action, const uint16_t *map, int family) 
  return names.count?[names componentsJoinedByString:@" / "]:@"—";
 }
 
+#define SETTINGS_PAD_HOTKEY_CONTROLS 1
 #include "bindings_diagram.h"   /* the key bindings drawings */
 
 @class TOTKSettingsPanel;
@@ -441,6 +558,13 @@ enum { SETTINGS_TABS_MAX = 16 };
  if(i!=self.selectedSegment){self.selectedSegment=i;[self sendAction:self.action to:self.target];}
 }
 @end
+/* A page of rows that scrolls. Its bar lies over the rows' margin: AppKit gives every scroll view the system's style again
+   when a mouse comes or goes (NSScroller.h, preferredScrollerStyle), and that one can take 17 pt off the page. */
+@interface TOTKPageScroll:NSScrollView
+@end
+@implementation TOTKPageScroll
+-(void)setScrollerStyle:(NSScrollerStyle)style{(void)style;[super setScrollerStyle:NSScrollerStyleOverlay];}
+@end
 /* One row's band on a page of rows; picked (the controller's place), the white block. */
 @interface TOTKRowBand:NSView
 @property(nonatomic) BOOL picked;
@@ -497,7 +621,10 @@ enum { SETTINGS_TABS_MAX = 16 };
 @property CGFloat panelW;
 @property(strong) TOTKKeyboardDiagram *keyboardDiagram;
 @property(strong) TOTKControllerDiagram *padDiagram;
+@property(strong) TOTKRowBand *padPanelBand, *padShotBand;
+@property(strong) NSPopUpButton *padPanelPop, *padShotPop;
 @property(strong) TOTKTabs *deviceTabs;   /* keyboard and mouse, or controller */
+@property(strong) NSView *tiltStrip;   /* the key bindings page: tilt mode's two menus, under the controller */
 @property(strong) NSTextField *drawingsHelp;
 @property(strong) NSButton *listToggle;   /* "Show as list" / "Show drawings" */
 @property(strong) NSArray<NSNumber *> *padOrder;   /* the controller buttons a controller moves through on the drawing */
@@ -539,6 +666,19 @@ static NSString *contrib_tab_pseudonym(NSString *path) { (void)path; return nil;
 #endif
 #if SETTINGS_HAS_SHOTS
 #include "shot_tab.h"   /* the 截图分享 page */
+#endif
+#if SETTINGS_HAS_CHEATS
+#include "cheat_tab.h"   /* the 金手指 page */
+#endif
+#if SETTINGS_HAS_CHARACTERS
+static void settings_show(int open);   /* below: 重启游戏 closes the panel first */
+#include "character_tab.h"   /* the 角色替换 page */
+#endif
+#if SETTINGS_HAS_MMD && SETTINGS_HAS_CHARACTERS
+#include "mmd_tab.h"   /* the 换模型 page (uses character_tab.h's restart) */
+#endif
+#if SETTINGS_HAS_BLUEPRINTS
+#include "blueprint_tab.h"   /* the 蓝图 page (games/totk/runtime) */
 #endif
 
 /* 访问主页 (user 2026-11-11): the site's home with this game, the view of the page shown (the 排行榜 page: the board, the
@@ -582,7 +722,10 @@ static BOOL settings_drawings_fit(void) {
 }
 static BOOL settings_drawings_for(NSInteger page) { return page==SETTINGS_PAGE_BINDINGS&&!g_settings_bindings_list&&settings_drawings_fit(); }
 static NSString *settings_version_text(void) {
- const char *commit=getenv("TOTK_SOURCE_COMMIT");   /* the commit the app was built from (build_app.py, the launcher) */
+ /* which code the app is made of (user 2026-12-29: "显示 代码的 version"): its number, as MNG Launcher's title says it; an app
+    that recorded none names its commit. The HUD box and the log keep the commit. */
+ const char *number=getenv("TOTK_CODE_NUMBER"),*commit=getenv("TOTK_SOURCE_COMMIT");
+ if(number&&*number)return [NSString stringWithFormat:@(TOTK_UI("版本 %s · 代码 %s","Ver. %s · code %s")),SETTINGS_GAME_VERSION,number];
  if(commit&&*commit)return [NSString stringWithFormat:@(TOTK_UI("版本 %s · 构建 %s","Ver. %s · build %s")),SETTINGS_GAME_VERSION,commit];
  return [NSString stringWithFormat:@(TOTK_UI("版本 %s","Ver. %s")),SETTINGS_GAME_VERSION];
 }
@@ -596,9 +739,13 @@ enum { SETTINGS_W = 740, SETTINGS_NARROW_W = 600, SETTINGS_ROW_H = 34, SETTINGS_
        SETTINGS_CELL_W = 118, SETTINGS_CELL_MAX_W = 140, SETTINGS_CELL_GAP = 6, SETTINGS_BIND_ROW_H = 28, SETTINGS_SECTION_H = 24 };
 -(instancetype)init{return [self initWithRows:settings_rows()];}
 -(instancetype)initWithRows:(NSArray<TOTKSettingRow *> *)rows{
- /* The tallest page decides the panel's height (the key bindings page has its own drawing). */
- NSUInteger perPage[SETTINGS_PAGES]={0};for(TOTKSettingRow *r in rows)perPage[r.page]++;
- NSUInteger most=MAX(perPage[SETTINGS_PAGE_VR],perPage[SETTINGS_PAGE_OCARINA]);for(NSUInteger i=0;i<SETTINGS_PAGE_BINDINGS;i++)most=MAX(most,perPage[i]);
+ if(runtime_tilt_available())rows=[rows arrayByAddingObjectsFromArray:settings_tilt_rows()];
+ /* The tallest page decides the panel's height (the key bindings page has its own drawing). Rows shown for a while
+    (r.scrolls) make the panel taller where the window has room, and their page scroll where it has not. */
+ NSUInteger perPage[SETTINGS_PAGES]={0},scrolling[SETTINGS_PAGES]={0},most=0,longest=0;
+ for(TOTKSettingRow *r in rows)(r.scrolls?scrolling:perPage)[r.page]+=1+r.extraRows;
+ for(NSInteger p=0;p<SETTINGS_PAGES;p++)if(p<SETTINGS_PAGE_BINDINGS||p==SETTINGS_PAGE_VR||p==SETTINGS_PAGE_OCARINA){
+  most=MAX(most,perPage[p]);longest=MAX(longest,perPage[p]+scrolling[p]);}
  /* The rows close up (down to 24 pt, 2 pt apart: a 26 pt menu then meets the next one's edge) when the panel would not fit the window (21:9 or 32:9 on a laptop
     screen), so its title, close button, tabs and first rows stay in view. */
  CGFloat n=most,rowH=SETTINGS_ROW_H,gap=SETTINGS_GAP,room=window?window.contentView.bounds.size.height-8:CGFLOAT_MAX;
@@ -606,7 +753,7 @@ enum { SETTINGS_W = 740, SETTINGS_NARROW_W = 600, SETTINGS_ROW_H = 34, SETTINGS_
  /* The key bindings drawings need a wider, taller panel (PR #1210); it is made at that size while they are shown. */
  BOOL drawings=settings_drawings_for(g_settings_page);
  CGFloat roomW=window?window.contentView.bounds.size.width-8:CGFLOAT_MAX;   /* a narrower window: a narrower panel, kept inside */
- CGFloat body=n*(rowH+gap)-gap,h=SETTINGS_TOP+body+SETTINGS_BOTTOM,W=fmax(SETTINGS_NARROW_W,fmin(SETTINGS_W,roomW));
+ CGFloat body=longest*(rowH+gap)-gap,h=SETTINGS_TOP+body+SETTINGS_BOTTOM,W=fmax(SETTINGS_NARROW_W,fmin(SETTINGS_W,roomW));
  if(!drawings&&h>room){h=room;body=fmax(0,h-SETTINGS_TOP-SETTINGS_BOTTOM);}   /* more controls: scroll rather than grow past the window */
  if(drawings){W=SETTINGS_WIDE_W;h=fmax(h,SETTINGS_WIDE_H);body=h-SETTINGS_TOP-SETTINGS_BOTTOM;}
  if(!(self=[super initWithFrame:NSMakeRect(0,0,W,h)]))return nil;
@@ -639,7 +786,7 @@ enum { SETTINGS_W = 740, SETTINGS_NARROW_W = 600, SETTINGS_ROW_H = 34, SETTINGS_
  title.textColor=NSColor.whiteColor;title.frame=NSMakeRect(18,h-38,300,24);[self addSubview:title];
  NSButton *close=[NSButton buttonWithTitle:@"✕" target:self action:@selector(close:)];close.bordered=NO;close.refusesFirstResponder=YES;
  close.font=[NSFont systemFontOfSize:15 weight:NSFontWeightBold];close.contentTintColor=NSColor.whiteColor;close.frame=NSMakeRect(W-40,h-40,28,28);[self addSubview:close];
- NSArray<NSString *> *pageNames=@[settings_text("画面","Display"),settings_text("输入","Input"),settings_text("用户","User"),settings_text("画面效果","Effects"),settings_text("按键设置","Key bindings"),settings_text("着色器贡献","Shaders"),settings_text("性能排行榜","Performance"),settings_text("截图分享","Screenshots"),settings_text("陶笛","Ocarina"),@"VR"];   /* SETTINGS_PAGE_* order */
+ NSArray<NSString *> *pageNames=@[settings_text("画面","Display"),settings_text("输入","Input"),settings_text("用户","User"),settings_text("画面效果","Effects"),settings_text("按键设置","Key bindings"),settings_text("着色器贡献","Shaders"),settings_text("性能排行榜","Performance"),settings_text("截图分享","Screenshots"),settings_text("金手指","Cheats"),settings_text("角色替换","Characters"),settings_text("模型选择","Models"),settings_text("陶笛","Ocarina"),settings_text("画面清晰度","Clarity"),settings_text("蓝图下载和分享","Blueprints"),settings_text("瞬移","Fast Travel"),settings_text("换模型","Models (MMD)"),@"VR"];   /* SETTINGS_PAGE_* order */
  NSMutableArray<NSString *> *tabNames=[NSMutableArray array];   /* the pages this game has (settings_page_present) */
  for(NSInteger p=0;p<SETTINGS_PAGES;p++)if(settings_page_present(p))[tabNames addObject:pageNames[(NSUInteger)p]];
  TOTKTabs *tabs=[[TOTKTabs alloc] initWithLabels:tabNames target:self action:@selector(tabChanged:)];
@@ -649,13 +796,15 @@ enum { SETTINGS_W = 740, SETTINGS_NARROW_W = 600, SETTINGS_ROW_H = 34, SETTINGS_
     350 ("GPU keep-alive (holds the clock up; hotter, more power)" is 348); 260 in a narrower panel */
  CGFloat popW=fmax(SETTINGS_POP_W,fmin(SETTINGS_POP_MAX_W,W-28-24-SETTINGS_LABEL_W));
  NSView *(^rowPage)(NSInteger)=^NSView *(NSInteger p){   /* the pages of rows: display, input, effects and (zeldaVR) VR */
-  NSUInteger count=0;for(TOTKSettingRow *r in rows)if(r.page==p)count++;
+  NSUInteger count=0;for(TOTKSettingRow *r in rows)if(r.page==p)count+=1+r.extraRows;
   CGFloat docH=fmax(body,count*(rowH+gap)-gap);
   NSView *page=[[NSView alloc] initWithFrame:NSMakeRect(0,SETTINGS_BOTTOM,W,docH)];NSUInteger k=0;
   for(TOTKSettingRow *r in rows){
    if(r.page!=p)continue;
-   CGFloat y=docH-(k+1)*rowH-k*gap,rw=W-28;k++;
-   TOTKRowBand *band=[[TOTKRowBand alloc] initWithFrame:NSMakeRect(14,y,rw,rowH)];[page addSubview:band];
+   k+=1+r.extraRows;
+   CGFloat y=docH-k*(rowH+gap)+gap,rw=W-28,bandH=rowH+r.extraRows*(rowH+gap);
+   TOTKRowBand *band=[[TOTKRowBand alloc] initWithFrame:NSMakeRect(14,y,rw,bandH)];[page addSubview:band];
+   if(r.control){r.control.frame=band.bounds;[band addSubview:r.control];continue;}
    NSTextField *label=[NSTextField labelWithString:r.title];label.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
    label.textColor=[NSColor colorWithCalibratedWhite:0.92 alpha:1];label.frame=NSMakeRect(12,floor((rowH-18)/2),rw-popW-24,18);[band addSubview:label];
    if(r.slider){
@@ -666,7 +815,7 @@ enum { SETTINGS_W = 740, SETTINGS_NARROW_W = 600, SETTINGS_ROW_H = 34, SETTINGS_
     NSTextField *value=[NSTextField labelWithString:@""];value.font=[NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
     value.textColor=label.textColor;value.alignment=NSTextAlignmentRight;value.frame=NSMakeRect(rw-12-valueW,floor((rowH-18)/2),valueW,18);[band addSubview:value];r.valueLabel=value;
    }else if(r.text){   /* a fixed value with the button that changes it at the row's end (the screenshot folder) */
-    NSButton *b=[NSButton buttonWithTitle:r.buttonTitle?:@"" target:nil action:nil];
+    NSButton *b=[NSButton buttonWithTitle:(r.buttonText?r.buttonText():r.buttonTitle)?:@"" target:nil action:nil];
     b.controlSize=NSControlSizeSmall;b.font=[NSFont systemFontOfSize:11];[b sizeToFit];
     b.frame=NSMakeRect(rw-8-b.frame.size.width,floor((rowH-b.frame.size.height)/2),b.frame.size.width,b.frame.size.height);
     if(!r.buttonAction){b.hidden=YES;b.enabled=NO;b.frame=NSMakeRect(rw-8,0,0,0);}
@@ -681,7 +830,7 @@ enum { SETTINGS_W = 740, SETTINGS_NARROW_W = 600, SETTINGS_ROW_H = 34, SETTINGS_
    r.control.refusesFirstResponder=YES;r.control.target=r;r.control.action=@selector(changed:);[band addSubview:r.control];
   }
   if(docH>body){
-   NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,SETTINGS_BOTTOM,W,body)];
+   NSScrollView *scroll=[[TOTKPageScroll alloc] initWithFrame:NSMakeRect(0,SETTINGS_BOTTOM,W,body)];
    scroll.hasVerticalScroller=YES;scroll.autohidesScrollers=YES;scroll.scrollerStyle=NSScrollerStyleOverlay;
    scroll.drawsBackground=NO;scroll.borderType=NSNoBorder;
    page.frame=NSMakeRect(0,0,W,docH);scroll.documentView=page;
@@ -707,10 +856,45 @@ enum { SETTINGS_W = 740, SETTINGS_NARROW_W = 600, SETTINGS_ROW_H = 34, SETTINGS_
 #else
  [pages addObject:[[NSView alloc] initWithFrame:NSZeroRect]];   /* no 截图分享 page */
 #endif
+#if SETTINGS_HAS_CHEATS
+ NSView *cheatsPage=[self cheatsPageWithFrame:bindingsFrame];[self addSubview:cheatsPage];[pages addObject:cheatsPage];   /* cheat_tab.h */
+#else
+ [pages addObject:[[NSView alloc] initWithFrame:NSZeroRect]];   /* no 金手指 page */
+#endif
+#if SETTINGS_HAS_CHARACTERS
+ NSView *characters=[self charactersPageWithFrame:bindingsFrame];[self addSubview:characters];[pages addObject:characters];   /* character_tab.h */
+#else
+ [pages addObject:[[NSView alloc] initWithFrame:NSZeroRect]];   /* no 角色替换 page */
+#endif
+#if SETTINGS_HAS_MODELS
+ [pages addObject:rowPage(SETTINGS_PAGE_MODELS)];   /* the game's rows on its 模型选择 page (settings_game.h) */
+#else
+ [pages addObject:[[NSView alloc] initWithFrame:NSZeroRect]];   /* no 模型选择 page */
+#endif
 #if SETTINGS_HAS_OCARINA
  [pages addObject:rowPage(SETTINGS_PAGE_OCARINA)];   /* the game's rows on its 陶笛 page (settings_game.h) */
 #else
  [pages addObject:[[NSView alloc] initWithFrame:NSZeroRect]];   /* no 陶笛 page: its place kept, self.pages[SETTINGS_PAGE_*] */
+#endif
+#if SETTINGS_HAS_CLARITY
+ [pages addObject:rowPage(SETTINGS_PAGE_CLARITY)];   /* the game's rows on its 画面清晰度 page (settings_game.h) */
+#else
+ [pages addObject:[[NSView alloc] initWithFrame:NSZeroRect]];   /* no 画面清晰度 page */
+#endif
+#if SETTINGS_HAS_BLUEPRINTS
+ NSView *blueprints=[self blueprintsPageWithFrame:bindingsFrame];[self addSubview:blueprints];[pages addObject:blueprints];   /* blueprint_tab.h */
+#else
+ [pages addObject:[[NSView alloc] initWithFrame:NSZeroRect]];   /* no 蓝图 page */
+#endif
+#if SETTINGS_HAS_TRAVEL
+ [pages addObject:rowPage(SETTINGS_PAGE_TRAVEL)];   /* the game's rows on its 瞬移 page (settings_game.h) */
+#else
+ [pages addObject:[[NSView alloc] initWithFrame:NSZeroRect]];   /* no 瞬移 page */
+#endif
+#if SETTINGS_HAS_MMD && SETTINGS_HAS_CHARACTERS
+ NSView *mmd=[self modelSwapPageWithFrame:bindingsFrame];[self addSubview:mmd];[pages addObject:mmd];   /* mmd_tab.h */
+#else
+ [pages addObject:[[NSView alloc] initWithFrame:NSZeroRect]];   /* no 换模型 page */
 #endif
 #if SETTINGS_HAS_VR
  if(vr_enabled())[pages addObject:rowPage(SETTINGS_PAGE_VR)];
@@ -778,7 +962,9 @@ enum { SETTINGS_W = 740, SETTINGS_NARROW_W = 600, SETTINGS_ROW_H = 34, SETTINGS_
  CGFloat xs[4]={24,14+cx0,14+cx1,14+cx2},ws[4]={cx0-16,cell,cell,cell};
  for(int i=0;i<4;i++){NSTextField *t=[NSTextField labelWithString:titles[i]];t.font=[NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];t.textColor=dim;
   t.alignment=i?NSTextAlignmentCenter:NSTextAlignmentLeft;t.lineBreakMode=NSLineBreakByTruncatingTail;t.frame=NSMakeRect(xs[i],h-50,ws[i],16);[page addSubview:t];if(i==3)self.padHeader=t;}
- NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,w,fmax(0,h-54))];
+ BOOL hasTilt=runtime_tilt_available()!=0;
+ NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:hasTilt?NSMakeRect(0,SETTINGS_ROW_H+6,w,fmax(0,h-60-SETTINGS_ROW_H)):NSMakeRect(0,0,w,fmax(0,h-54))];
+ if(hasTilt)[page addSubview:[self tiltStripWithWidth:w]];
  scroll.hasVerticalScroller=YES;scroll.autohidesScrollers=YES;scroll.drawsBackground=NO;scroll.borderType=NSNoBorder;
  TOTKFlippedView *list=[[TOTKFlippedView alloc] initWithFrame:NSMakeRect(0,0,w,0)];
  int count;const SettingsAction *actions=settings_actions(&count);CGFloat y=0;
@@ -832,6 +1018,18 @@ enum { SETTINGS_W = 740, SETTINGS_NARROW_W = 600, SETTINGS_ROW_H = 34, SETTINGS_
 #endif
 #if SETTINGS_HAS_SHOTS
  if(page==SETTINGS_PAGE_SHOTS)[self refreshShotsPage];   /* the pictures now (read again at most once a minute) */
+#endif
+#if SETTINGS_HAS_CHEATS
+ if(page==SETTINGS_PAGE_CHEATS)[self refreshCheatsPage];
+#endif
+#if SETTINGS_HAS_CHARACTERS
+ if(page==SETTINGS_PAGE_CHARACTERS)[self refreshCharactersPage];   /* the list now (read once a page is shown) */
+#endif
+#if SETTINGS_HAS_MMD && SETTINGS_HAS_CHARACTERS
+ if(page==SETTINGS_PAGE_MMD)[self refreshModelSwapPage];
+#endif
+#if SETTINGS_HAS_BLUEPRINTS
+ if(page==SETTINGS_PAGE_BLUEPRINTS)[self refreshBlueprintsPage];   /* the save and the shared list now */
 #endif
  [self layoutFooter];[self updateTargets];[self refreshBindings];
  [self.bindingsScroll.documentView scrollPoint:NSZeroPoint];   /* the list from its top (moving with a controller scrolls) */
@@ -895,9 +1093,37 @@ static void settings_footer_note(NSString *text, BOOL bad) { (void)bad; [setting
  });
 }
 #endif
+/* Tilt mode's menus show only when tilt mode is built into this game and currently allowed by the canonical runtime
+   predicate (runtime_tilt_allowed: six-axis enabled, TOTK_GYRO_EMU and real-gyro controller state), and on the drawings
+   only with the controller: the list or the controller drawing then gives up their row. YES when that changed. */
+-(BOOL)tiltLayout{
+ BOOL shown=runtime_tilt_available()&&runtime_tilt_allowed()&&(!self.drawings||g_settings_bindings_device);
+ if(!self.tiltStrip||self.tiltStrip.hidden!=shown)return NO;
+ self.tiltStrip.hidden=!shown;
+ NSView *area=self.drawings?(NSView *)self.padDiagram:(NSView *)self.bindingsScroll;
+ CGFloat top=NSMaxY(area.frame),bottom=shown?SETTINGS_ROW_H+6:0;
+ area.frame=NSMakeRect(area.frame.origin.x,bottom,area.frame.size.width,fmax(0,top-bottom));
+ return YES;
+}
+/* Tilt mode's two menus side by side in one band (the rows on the key bindings page), at the page's bottom. */
+-(NSView *)tiltStripWithWidth:(CGFloat)w{
+ NSView *strip=[[NSView alloc] initWithFrame:NSMakeRect(0,0,w,SETTINGS_ROW_H)];NSUInteger k=0;
+ CGFloat bw=floor((w-28-SETTINGS_GAP)/2),popW=fmin(SETTINGS_POP_W,bw-120);
+ for(TOTKSettingRow *r in self.allRows){
+  if(r.page!=SETTINGS_PAGE_BINDINGS)continue;
+  TOTKRowBand *band=[[TOTKRowBand alloc] initWithFrame:NSMakeRect(14+k*(bw+SETTINGS_GAP),0,bw,SETTINGS_ROW_H)];k++;
+  [strip addSubview:band];
+  NSTextField *label=[NSTextField labelWithString:r.title];label.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];label.lineBreakMode=NSLineBreakByTruncatingTail;
+  label.textColor=[NSColor colorWithCalibratedWhite:0.92 alpha:1];label.frame=NSMakeRect(12,floor((SETTINGS_ROW_H-18)/2),bw-popW-28,18);[band addSubview:label];
+  NSPopUpButton *pop=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(bw-popW-8,floor((SETTINGS_ROW_H-26)/2),popW,26) pullsDown:NO];[pop addItemsWithTitles:r.choices];
+  r.control=pop;pop.refusesFirstResponder=YES;pop.target=r;pop.action=@selector(changed:);[band addSubview:pop];[r refresh];
+ }
+ self.tiltStrip=strip;return strip;
+}
 /* What a controller moves through: the rows; on the list, its rows and the buttons below; on the drawings, the device
    switch, the controller's buttons (the controller drawing) and the buttons below. */
 -(void)updateTargets{
+ [self tiltLayout];
  [self.controllerTargets removeAllObjects];self.padOrder=@[];
  if(self.page==SETTINGS_PAGE_CONTRIB){
 #if SETTINGS_HAS_CONTRIB
@@ -910,15 +1136,34 @@ static void settings_footer_note(NSString *text, BOOL bad) { (void)bad; [setting
 #if SETTINGS_HAS_SHOTS
  else if(self.page==SETTINGS_PAGE_SHOTS)[self.controllerTargets addObjectsFromArray:[self shotsPageTargets]];
 #endif
+#if SETTINGS_HAS_CHEATS
+ else if(self.page==SETTINGS_PAGE_CHEATS)[self.controllerTargets addObjectsFromArray:[self cheatsPageTargets]];
+#endif
+#if SETTINGS_HAS_CHARACTERS
+ else if(self.page==SETTINGS_PAGE_CHARACTERS)[self.controllerTargets addObjectsFromArray:[self charactersPageTargets]];
+#endif
+#if SETTINGS_HAS_MMD && SETTINGS_HAS_CHARACTERS
+ else if(self.page==SETTINGS_PAGE_MMD)[self.controllerTargets addObjectsFromArray:[self modelSwapPageTargets]];
+#endif
+#if SETTINGS_HAS_BLUEPRINTS
+ else if(self.page==SETTINGS_PAGE_BLUEPRINTS)[self.controllerTargets addObjectsFromArray:[self blueprintsPageTargets]];
+#endif
  else if(self.page!=SETTINGS_PAGE_BINDINGS){for(TOTKSettingRow *r in self.rows)[self.controllerTargets addObject:r.control.superview];
   NSArray<NSButton *> *foot=self.page==SETTINGS_PAGE_DISPLAY?self.displayButtons:self.page==SETTINGS_PAGE_USERS?self.userButtons:@[];
   for(NSButton *b in foot.reverseObjectEnumerator)if(!b.hidden)[self.controllerTargets addObject:b];
   for(NSButton *b in self.effectsButtons)if(!b.hidden)[self.controllerTargets addObject:b];}
  else if(!self.drawings){[self.controllerTargets addObjectsFromArray:self.bindingTargets];
+  if(self.tiltStrip&&!self.tiltStrip.hidden)for(TOTKSettingRow *r in self.rows)[self.controllerTargets addObject:r.control.superview];   /* tilt mode's menus */
   for(NSButton *b in @[self.resetButtons[0],self.resetButtons[1],self.listToggle])if(!b.hidden&&b.enabled)[self.controllerTargets addObject:b];}
  else{
   [self.controllerTargets addObject:self.deviceTabs];
-  if(g_settings_bindings_device){self.padOrder=[self.padDiagram order];for(NSUInteger i=0;i<self.padOrder.count;i++)[self.controllerTargets addObject:self.padDiagram];}
+  if(g_settings_bindings_device){
+   self.padOrder=[self.padDiagram order];
+   for(NSUInteger i=0;i<self.padOrder.count;i++)[self.controllerTargets addObject:self.padDiagram];
+   if(self.padPanelBand)[self.controllerTargets addObject:self.padPanelBand];
+   if(self.padShotBand)[self.controllerTargets addObject:self.padShotBand];
+   if(self.tiltStrip&&!self.tiltStrip.hidden)for(TOTKSettingRow *r in self.rows)[self.controllerTargets addObject:r.control.superview];   /* tilt mode's menus */
+  }
   for(NSButton *b in @[self.resetButtons[0],self.resetButtons[1],self.listToggle])if(!b.hidden)[self.controllerTargets addObject:b];
  }
  [self.controllerTargets addObject:self.homeButton];   /* 访问主页, last on every page */
@@ -933,18 +1178,70 @@ static void settings_footer_note(NSString *text, BOOL bad) { (void)bad; [setting
  device.selectedSegment=g_settings_bindings_device;[page addSubview:device];self.deviceTabs=device;
  NSTextField *help=[NSTextField labelWithString:@""];help.font=[NSFont systemFontOfSize:11];help.textColor=[NSColor colorWithCalibratedWhite:0.7 alpha:1];
  help.lineBreakMode=NSLineBreakByTruncatingTail;help.frame=NSMakeRect(362,h-25,w-380,16);[page addSubview:help];self.drawingsHelp=help;
- NSRect area=NSMakeRect(14,0,w-28,h-36);__weak TOTKSettingsPanel *weak=self;
+ BOOL hasTilt=runtime_tilt_available()!=0;
+ NSRect area=NSMakeRect(14,0,w-28,h-36),padArea=hasTilt?NSMakeRect(14,SETTINGS_ROW_H+6,w-28,h-42-SETTINGS_ROW_H):area;__weak TOTKSettingsPanel *weak=self;
  TOTKKeyboardDiagram *keys=[[TOTKKeyboardDiagram alloc] initWithFrame:area];
  keys.pick=^(int input,NSRect at){settings_pointer_used();[weak popMenuForInput:input pad:NO at:at];};
- TOTKControllerDiagram *pad=[[TOTKControllerDiagram alloc] initWithFrame:area];
+ TOTKControllerDiagram *pad=[[TOTKControllerDiagram alloc] initWithFrame:padArea];
  pad.pick=^(int physical,NSRect at){settings_pointer_used();[weak popMenuForInput:physical pad:YES at:at];};
  [page addSubview:keys];[page addSubview:pad];self.keyboardDiagram=keys;self.padDiagram=pad;
+ /* Function-to-button controls for the two controller hotkeys below the diagram (keeps the per-button menu pure game actions). */
+ CGFloat bandW=350,bandGap=16,x0=floor((w-(2*bandW+bandGap))/2),yBand=fmax(hasTilt?SETTINGS_ROW_H+10:24,h-378);
+ TOTKRowBand *(^makeHotkeyBand)(CGFloat,NSString *,SEL,NSPopUpButton **)=^TOTKRowBand *(CGFloat bx,NSString *title,SEL action,NSPopUpButton **outPop){
+  TOTKRowBand *band=[[TOTKRowBand alloc] initWithFrame:NSMakeRect(bx,yBand,bandW,32)];
+  NSTextField *label=[NSTextField labelWithString:title];label.font=[NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+  label.textColor=[NSColor colorWithCalibratedWhite:0.92 alpha:1];label.lineBreakMode=NSLineBreakByTruncatingTail;
+  label.frame=NSMakeRect(12,7,112,18);[band addSubview:label];
+  NSPopUpButton *pop=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(128,3,214,26) pullsDown:NO];
+  pop.controlSize=NSControlSizeSmall;pop.font=[NSFont systemFontOfSize:12];pop.refusesFirstResponder=YES;
+  pop.target=self;pop.action=action;[band addSubview:pop];
+  [page addSubview:band];*outPop=pop;return band;
+ };
+ NSPopUpButton *panelPop=nil,*shotPop=nil;
+ self.padPanelBand=makeHotkeyBand(x0,settings_text("设置面板","Settings panel"),@selector(padPanelChanged:),&panelPop);
+ self.padShotBand=makeHotkeyBand(x0+bandW+bandGap,settings_text("截图","Screenshot"),@selector(padShotChanged:),&shotPop);
+ self.padPanelPop=panelPop;self.padShotPop=shotPop;
+ [self refreshPadHotkeys];
+ if(hasTilt)[page addSubview:[self tiltStripWithWidth:w]];
  [self showDevice];
  return page;
+}
+-(void)refreshPadHotkeys{
+ if(!self.padPanelPop||!self.padShotPop)return;
+ int family=settings_pad_family();
+ uint16_t map[CONTROLLER_BUTTONS];uint8_t modes[CONTROLLER_BUTTONS];runtime_controller_map_get(map,modes);
+ int panelBtn=runtime_gamepad_settings_button(),shotBtn=runtime_gamepad_screenshot_button();
+ NSMenu *pm=self.padPanelPop.menu;[pm removeAllItems];
+ void (^addItem)(NSMenu *,NSString *,NSInteger)=^(NSMenu *m,NSString *t,NSInteger tag){
+  NSMenuItem *it=[[NSMenuItem alloc] initWithTitle:t action:nil keyEquivalent:@""];it.tag=tag;[m addItem:it];
+ };
+ addItem(pm,settings_text("关闭","Off"),CONTROLLER_SETTINGS_NONE);
+ addItem(pm,[NSString stringWithFormat:@"%@ + %@",settings_pad_button(4,family),settings_pad_button(5,family)],CONTROLLER_SETTINGS_CHORD);
+ if(family==GAMEPAD_TYPE_PLAYSTATION)addItem(pm,settings_pad_button(16,family),16);
+ else if(panelBtn==16)addItem(pm,settings_text("仅 PS 触控板","PS touchpad only"),16);
+ for(int p=0;p<CONTROLLER_SWITCH_BUTTONS;p++)addItem(pm,settings_pad_button(p,family),p);
+ [self.padPanelPop selectItemWithTag:panelBtn];
+ NSMenu *sm=self.padShotPop.menu;[sm removeAllItems];
+ addItem(sm,settings_text("关闭","Off"),-1);
+ void (^addShotItem)(int)=^(int p){
+  addItem(sm,[NSString stringWithFormat:@(TOTK_UI("%@（长按 %d 秒）","%@ (hold %d s)")),settings_pad_button(p,family),CONTROLLER_SCREENSHOT_HOLD_MS/1000],p);
+ };
+ if(family==GAMEPAD_TYPE_PLAYSTATION)addShotItem(16);
+ else if(shotBtn==16)addItem(sm,settings_text("默认（仅 PS 触控板）","Default (PS touchpad only)"),16);
+ for(int p=0;p<CONTROLLER_SWITCH_BUTTONS;p++)addShotItem(p);
+ [self.padShotPop selectItemWithTag:shotBtn];
+}
+-(void)padPanelChanged:(NSPopUpButton *)pop{
+ runtime_gamepad_settings_button_set((int)pop.selectedTag);[self refreshBindings];
+}
+-(void)padShotChanged:(NSPopUpButton *)pop{
+ runtime_gamepad_screenshot_button_set((int)pop.selectedTag);[self refreshBindings];
 }
 -(void)showDevice{
  BOOL pad=g_settings_bindings_device!=0;
  self.keyboardDiagram.hidden=pad;self.padDiagram.hidden=!pad;self.deviceTabs.selectedSegment=pad;
+ self.padPanelBand.hidden=!pad;self.padShotBand.hidden=!pad;
+ if(pad)[self refreshPadHotkeys];
  self.drawingsHelp.stringValue=pad?settings_text("点图上的按钮，再选它的功能。用手柄：上下选按钮，左右改功能。",
    "Click a button on the drawing, then pick what it does. With a controller: up / down picks a button, left / right changes it.")
   :settings_text("点图上的按键或鼠标按键，再选它的功能。有颜色的按键正在使用。","Click a key or mouse button on the drawing, then pick what it does. Coloured keys are in use.");
@@ -958,27 +1255,32 @@ static void settings_footer_note(NSString *text, BOOL bad) { (void)bad; [setting
 -(NSMenu *)menuForInput:(int)input pad:(BOOL)pad{
  NSMenu *menu=[[NSMenu alloc] initWithTitle:@""];menu.autoenablesItems=NO;
  KeyMap keys;uint16_t map[CONTROLLER_BUTTONS];uint8_t modes[CONTROLLER_BUTTONS];int now;
- if(pad){runtime_controller_map_get(map,modes);now=runtime_gamepad_settings_button()==input?SETTINGS_BIND_PANEL:controller_map_target(map[input]);}else{runtime_keymap_get(&keys);now=keymap_action_of(&keys,input,NULL);}
+ if(pad){runtime_controller_map_get(map,modes);now=controller_map_target(map[input]);}else{runtime_keymap_get(&keys);now=keymap_action_of(&keys,input,NULL);}
  NSMenuItem *title=[[NSMenuItem alloc] initWithTitle:pad?settings_pad_button(input,settings_pad_family()):settings_input_text(input) action:nil keyEquivalent:@""];
  title.enabled=NO;[menu addItem:title];
  int count;const SettingsAction *all=settings_actions(&count);
  for(int i=0;i<count;i++){
   const SettingsAction *a=&all[i];
-  if(pad&&a->action>=KEYMAP_SWITCH_BUTTONS&&a->action!=SETTINGS_BIND_PANEL&&a->action!=KEYMAP_SCREENSHOT)continue;   /* the sticks stay sticks on a controller */
+  if(pad&&a->action>=KEYMAP_SWITCH_BUTTONS)continue;   /* sticks stay sticks; settings panel & screenshot live below the diagram */
   if(!pad&&a->action==SETTINGS_BIND_PANEL)continue;   /* key 1, fixed */
-  if(pad&&input>CONTROLLER_SWITCH_BUTTONS&&(a->action==SETTINGS_BIND_PANEL||a->action==KEYMAP_SCREENSHOT))continue;   /* not a mouse button */
-  if(a->action<0){[menu addItem:[NSMenuItem sectionHeaderWithTitle:@(TOTK_UI(a->zh,a->en))]];continue;}
-  /* A controller's screenshot is a hold added to what the button drives: its own tick beside the action's. */
-  BOOL hold=pad&&a->action==KEYMAP_SCREENSHOT;
-  NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:hold?[NSString stringWithFormat:@(TOTK_UI("截图（长按 %d 秒）","Screenshot (hold %d s)")),CONTROLLER_SCREENSHOT_HOLD_MS/1000]:@(TOTK_UI(a->zh,a->en))
-   action:@selector(menuPicked:) keyEquivalent:@""];
+  if(a->action<0){
+   BOOL hasAny=NO;
+   for(int j=i+1;j<count&&all[j].action>=0;j++){
+    if(pad&&all[j].action>=KEYMAP_SWITCH_BUTTONS)continue;
+    if(!pad&&all[j].action==SETTINGS_BIND_PANEL)continue;
+    hasAny=YES;break;
+   }
+   if(hasAny)[menu addItem:[NSMenuItem sectionHeaderWithTitle:@(TOTK_UI(a->zh,a->en))]];
+   continue;
+  }
+  NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:@(TOTK_UI(a->zh,a->en)) action:@selector(menuPicked:) keyEquivalent:@""];
   item.target=self;item.tag=a->action;item.representedObject=@[@(input),@(pad)];
-  item.state=(hold?runtime_gamepad_screenshot_button()==input:a->action==now)?NSControlStateValueOn:NSControlStateValueOff;[menu addItem:item];
+  item.state=a->action==now?NSControlStateValueOn:NSControlStateValueOff;[menu addItem:item];
  }
  [menu addItem:[NSMenuItem separatorItem]];
  NSMenuItem *none=[[NSMenuItem alloc] initWithTitle:settings_text("无（不使用）","None (unused)") action:@selector(menuPicked:) keyEquivalent:@""];
  none.target=self;none.tag=-1;none.representedObject=@[@(input),@(pad)];
- none.state=now<0&&!(pad&&runtime_gamepad_screenshot_button()==input)?NSControlStateValueOn:NSControlStateValueOff;[menu addItem:none];
+ none.state=now<0?NSControlStateValueOn:NSControlStateValueOff;[menu addItem:none];
  return menu;
 }
 -(void)popMenuForInput:(int)input pad:(BOOL)pad at:(NSRect)at{
@@ -991,8 +1293,6 @@ static void settings_footer_note(NSString *text, BOOL bad) { (void)bad; [setting
 }
 -(void)menuPicked:(NSMenuItem *)item{
  NSArray<NSNumber *> *what=item.representedObject;
- /* None on a controller button: nothing at all, its screenshot hold too */
- if(what[1].boolValue&&item.tag<0&&what[0].intValue==runtime_gamepad_screenshot_button())runtime_gamepad_screenshot_button_set(-1);
  if(what[1].boolValue)[self assignPad:what[0].intValue action:(int)item.tag];else [self assignInput:what[0].intValue action:(int)item.tag];
 }
 -(void)assignInput:(int)input action:(int)action{
@@ -1004,7 +1304,7 @@ static void settings_footer_note(NSString *text, BOOL bad) { (void)bad; [setting
 -(void)assignPad:(int)physical action:(int)action{
  if(action==KEYMAP_SCREENSHOT){if(physical<=CONTROLLER_SWITCH_BUTTONS)runtime_gamepad_screenshot_button_set(physical);[self refreshBindings];return;}   /* a hold: what it drives stays */
  if(action==SETTINGS_BIND_PANEL){if(physical<=CONTROLLER_SWITCH_BUTTONS)runtime_gamepad_settings_button_set(physical);[self refreshBindings];return;}
- if(physical==runtime_gamepad_settings_button())runtime_gamepad_settings_button_set(-1);   /* it drives the game again; the panel goes back to L3 + R3 */
+ if(physical==runtime_gamepad_settings_button()&&action>=0)runtime_gamepad_settings_button_set(CONTROLLER_SETTINGS_CHORD);   /* it drives the game again; the panel goes back to L3 + R3 */
  uint16_t map[CONTROLLER_BUTTONS];uint8_t modes[CONTROLLER_BUTTONS];runtime_controller_map_get(map,modes);
  controller_map_assign(map,modes,physical,action);runtime_controller_map_set(map,modes);
  fprintf(stderr,"[totk] settings: controller %s -> %s\n",controller_physical_names[physical],action<0?"nothing":controller_switch_names[action]);
@@ -1016,7 +1316,9 @@ static void settings_footer_note(NSString *text, BOOL bad) { (void)bad; [setting
   self.aaMethod=dm_gfx_aa_method();dispatch_async(dispatch_get_main_queue(),^{settings_aa_rebuild();});
  }
 #endif
- for(TOTKSettingRow *r in self.allRows)[r refresh];[self refreshBindings];
+ for(TOTKSettingRow *r in self.allRows)[r refresh];
+ if(self.page==SETTINGS_PAGE_BINDINGS&&[self tiltLayout])[self updateTargets];
+ [self refreshBindings];
 #if SETTINGS_HAS_CONTRIB
  if(self.page==SETTINGS_PAGE_CONTRIB)[self refreshContribPage];
 #endif
@@ -1026,10 +1328,19 @@ static void settings_footer_note(NSString *text, BOOL bad) { (void)bad; [setting
 #if SETTINGS_HAS_SHOTS
  if(self.page==SETTINGS_PAGE_SHOTS)[self refreshShotsPage];
 #endif
+#if SETTINGS_HAS_CHEATS
+ if(self.page==SETTINGS_PAGE_CHEATS)[self refreshCheatsPage];
+#endif
+#if SETTINGS_HAS_CHARACTERS
+ if(self.page==SETTINGS_PAGE_CHARACTERS)[self refreshCharactersPage];
+#endif
+#if SETTINGS_HAS_BLUEPRINTS
+ if(self.page==SETTINGS_PAGE_BLUEPRINTS)[self refreshBlueprintsPage];
+#endif
 }
 -(void)refreshBindings{
  if(self.page!=SETTINGS_PAGE_BINDINGS)return;
- if(self.drawings){[self.keyboardDiagram setNeedsDisplay:YES];[self.padDiagram setNeedsDisplay:YES];return;}
+ if(self.drawings){[self refreshPadHotkeys];[self.keyboardDiagram setNeedsDisplay:YES];[self.padDiagram setNeedsDisplay:YES];return;}
  KeyMap keys;runtime_keymap_get(&keys);uint16_t map[CONTROLLER_BUTTONS];uint8_t modes[CONTROLLER_BUTTONS];runtime_controller_map_get(map,modes);
  int family=settings_pad_family();static const char *const families[GAMEPAD_TYPE_COUNT]={"","Xbox","PlayStation","Switch"};
  NSString *header=[NSString stringWithFormat:@(TOTK_UI("手柄（%s）","Controller (%s)")),families[family]];
@@ -1112,7 +1423,7 @@ static void settings_footer_note(NSString *text, BOOL bad) { (void)bad; [setting
 }
 -(void)clearBinding:(TOTKBindingButton *)box{
  [self endCapture];
- if(box.gameAction==SETTINGS_BIND_PANEL){if(box.slot==2)runtime_gamepad_settings_button_set(-1);}   /* back to L3 + R3 */
+ if(box.gameAction==SETTINGS_BIND_PANEL){if(box.slot==2)runtime_gamepad_settings_button_set(runtime_gamepad_settings_button()==CONTROLLER_SETTINGS_CHORD?CONTROLLER_SETTINGS_NONE:CONTROLLER_SETTINGS_CHORD);}   /* L3 + R3 <-> Off; single button -> L3 + R3 */
  else if(box.gameAction==KEYMAP_SCREENSHOT&&box.slot==2)runtime_gamepad_screenshot_button_set(-1);   /* no button takes screenshots */
  else if(box.slot<2){KeyMap keys;runtime_keymap_get(&keys);if(keymap_bind(&keys,box.gameAction,box.slot,KEYMAP_NONE))runtime_keymap_set(&keys);}
  else{uint16_t map[CONTROLLER_BUTTONS];uint8_t modes[CONTROLLER_BUTTONS];runtime_controller_map_get(map,modes);
@@ -1165,14 +1476,27 @@ static void settings_footer_note(NSString *text, BOOL bad) { (void)bad; [setting
  if(self.page==SETTINGS_PAGE_BINDINGS){   /* A on a row: wait for the new controller button; on a reset button: press it */
   NSView *target=self.controllerTargets[(NSUInteger)i];
   if(target==self.deviceTabs){self.deviceTabs.selectedSegment=!g_settings_bindings_device;[self deviceChanged:self.deviceTabs];return;}   /* the other device */
+  if(target==self.padPanelBand||target==self.padShotBand){
+   NSPopUpButton *p=target==self.padPanelBand?self.padPanelPop:self.padShotPop;
+   NSInteger n=p.numberOfItems;if(n<2)return;
+   NSInteger index=p.indexOfSelectedItem;if(index<0)index=0;
+   [p selectItemAtIndex:(index+(select?1:step)+n)%n];
+   if(target==self.padPanelBand)[self padPanelChanged:p];else [self padShotChanged:p];
+   [self controllerHighlight];return;
+  }
   int physical=target==self.padDiagram?[self padPhysical:(NSUInteger)i]:-1;
   if(physical>=0){   /* left / right (or A) go through the actions it can drive, then none */
    static const int cycle[]={KEYMAP_A,KEYMAP_B,KEYMAP_X,KEYMAP_Y,KEYMAP_ZL,KEYMAP_ZR,KEYMAP_L,KEYMAP_R,KEYMAP_LSTICK,KEYMAP_RSTICK,KEYMAP_PLUS,KEYMAP_MINUS,
-    KEYMAP_DUP,KEYMAP_DDOWN,KEYMAP_DLEFT,KEYMAP_DRIGHT,SETTINGS_BIND_PANEL,-1};
+    KEYMAP_DUP,KEYMAP_DDOWN,KEYMAP_DLEFT,KEYMAP_DRIGHT,-1};
    const int n=(int)(sizeof cycle/sizeof *cycle);
    uint16_t map[CONTROLLER_BUTTONS];uint8_t modes[CONTROLLER_BUTTONS];runtime_controller_map_get(map,modes);
-   int now=runtime_gamepad_settings_button()==physical?SETTINGS_BIND_PANEL:controller_map_target(map[physical]),at=n-1;for(int k=0;k<n;k++)if(cycle[k]==now)at=k;
+   int now=controller_map_target(map[physical]),at=n-1;for(int k=0;k<n;k++)if(cycle[k]==now)at=k;
    [self assignPad:physical action:cycle[(at+(select?1:step)+n)%n]];return;
+  }
+  for(TOTKSettingRow *r in self.rows)if(r.control.superview==target){   /* tilt mode's menus: left / right (or A) the next choice */
+   NSPopUpButton *p=(NSPopUpButton *)r.control;NSInteger n=p.numberOfItems,index=MAX(0,p.indexOfSelectedItem);
+   if(n>1){[p selectItemAtIndex:(index+(select?1:step)+n)%n];[r changed:p];}
+   [self controllerHighlight];return;
   }
   if(!select)return;
   if([target isKindOfClass:NSButton.class]){[(NSButton *)target performClick:nil];return;}
@@ -1256,6 +1580,18 @@ static void settings_rebuild(void) {
  if(!window||!settingsOpen)return;
  settings_panel_replace();[settingsPanel center];[settingsPanel refresh];
 }
+/* Made again with the controller on the row it was on (by its title) and its held buttons known, for a row that adds or
+   removes others: it must not jump to another row, or press it. */
+static void settings_rebuild_in_place(void) {
+ if(!window||!settingsOpen)return;
+ TOTKSettingsPanel *old=settingsPanel;NSInteger index=old.controllerIndex;
+ NSString *selected=index>=0&&index<(NSInteger)old.rows.count?old.rows[(NSUInteger)index].title:nil;
+ settings_rebuild();
+ settingsPanel.previousButtons=old.previousButtons;settingsPanel.previousDirection=old.previousDirection;
+ settingsPanel.controllerArmed=old.controllerArmed;settingsPanel.repeatAt=old.repeatAt;
+ for(NSUInteger i=0;selected&&i<settingsPanel.rows.count;i++)if([settingsPanel.rows[i].title isEqualToString:selected]){settingsPanel.controllerIndex=(NSInteger)i;break;}
+ [settingsPanel controllerHighlight];
+}
 /* The game's code that needs the panel (settings_aa_rebuild). */
 #define SETTINGS_GAME_PART 2
 #include "settings_game.h"
@@ -1324,6 +1660,9 @@ static void settings_user_added(NSString *name) {
 static NSTimer *settingsControllerTimer;
 static BOOL settingsControllerReady;
 static void settings_controller_tick(RuntimeGamepadState pad,BOOL requested,BOOL active,double now){
+#if SETTINGS_HAS_OCARINA
+ if(settingsOpen&&g_settings_page==SETTINGS_PAGE_OCARINA)settings_ocarina_tick(settingsPanel.rows);
+#endif
  if(textEntryOpen||!active||!pad.connected){
   settingsControllerReady=NO;
   if(settingsOpen)[settingsPanel controllerPad:pad time:now active:NO];
@@ -1344,9 +1683,21 @@ static void settings_controller_start(void){
  }];
  [NSRunLoop.mainRunLoop addTimer:settingsControllerTimer forMode:NSRunLoopCommonModes];
 }
+/* From a menu item (phone_settings_rows.h). */
+static void settings_open_page(NSInteger page){settings_show(1);if(settingsOpen)[settingsPanel selectPage:page];}
 void runtime_settings_toggle(void){dispatch_async(dispatch_get_main_queue(), ^{settings_show(!settingsOpen);});}
 /* Tests (input file "settings <page>", runtime/input.c): the panel opened on that page (SETTINGS_PAGE_*), or closed (-1). */
 void runtime_settings_page(int page){dispatch_async(dispatch_get_main_queue(), ^{
  if(page<0||!settings_page_present(page)){settings_show(NO);return;}   /* a page without a tab: closed */
  g_settings_page=page;settings_show(NO);settings_show(YES);
+});}
+/* Tests (input file "settings press <n>", runtime/input.c): the open page's controller target n pressed, as a
+   controller's A presses it (2026-12-04: a test presses 角色替换's 重启游戏 itself). Logged with the button's title. */
+void runtime_settings_press(int n){dispatch_async(dispatch_get_main_queue(), ^{
+ if(!settingsOpen||!settingsPanel)return;
+ [settingsPanel updateTargets];
+ if(n<0||n>=(int)settingsPanel.controllerTargets.count){fprintf(stderr,"[settings] press %d: the page has %lu targets\n",n,(unsigned long)settingsPanel.controllerTargets.count);return;}
+ NSView *v=settingsPanel.controllerTargets[(NSUInteger)n];
+ fprintf(stderr,"[settings] press %d: %s\n",n,[v isKindOfClass:NSButton.class]?((NSButton *)v).title.UTF8String:v.className.UTF8String);
+ settingsPanel.controllerIndex=n;[settingsPanel controllerChange:1 select:YES];
 });}

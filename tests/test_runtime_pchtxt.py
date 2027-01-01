@@ -7,14 +7,20 @@ import build_app
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'games/totk/scripts'))
+import rewritten_words  # noqa: E402
+
 BUILD_ID = bytes(range(0x10, 0x24))       # 20 bytes at 0x40 of the extracted main
-IMAGE = 0x3000000                          # the probe's main (tests/pchtxt_probe.c)
+DIGEST = '0123456789abcdef' * 4            # matches PROBE_DIGEST in tests/pchtxt_probe.c
+REWRITTEN = (0x80, 0x120, 0x2000)          # synthetic rewritten-word offsets (outside 0x40..0x4f and all reserved sites)
+IMAGE = 0x3000000                          # retail image end (key_off) in tests/pchtxt_probe.c
 HEADER = f'@nsobid-{BUILD_ID.hex().upper()}\n@flag print_values\n@flag offset_shift 0x100\n'
 
 
@@ -33,7 +39,7 @@ class PchtxtCases:
         gfx = ROOT / 'games/totk/third_party/d2r_gfx/gfx/nvn'
         build = subprocess.run([compiler, '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                                 '-Wno-deprecated-declarations', *cls.DEFINES, '-I' + str(gfx / 'include'),
-                                '-Wl,-undefined,dynamic_lookup', '-Wl,-dead_strip',
+                                '-Wl,-undefined,dynamic_lookup', '-Wl,-dead_strip', '-framework', 'CoreFoundation',
                                 str(ROOT / 'tests/pchtxt_probe.c'), '-o', str(cls.probe)],
                                capture_output=True, text=True, timeout=90)
         if build.returncode:
@@ -41,6 +47,7 @@ class PchtxtCases:
         main = cls.dir / 'extracted' / cls.GAME_DIR / 'exefs/main'
         main.parent.mkdir(parents=True)
         main.write_bytes(b'NSO0' + bytes(0x3c) + BUILD_ID + bytes(0x100))
+        (main.parent / 'main.rewritten-words').write_bytes(rewritten_words.encode(DIGEST, REWRITTEN))
 
     @classmethod
     def tearDownClass(cls):
@@ -79,18 +86,83 @@ class PchtxtCases:
         self.assertEqual(code, 3, out)
         self.assertIn('only @flag offset_shift 0x100 and print_values', out)
 
+    def test_a_file_that_is_not_there_is_named_and_the_player_is_told(self):
+        """2026-12-20 and 12-21: eight starts of one Mac ended here after 0.1 s; the reason had no path, and only the log
+        had the reason."""
+        missing = self.dir / 'not there.pchtxt'
+        run = subprocess.run([str(self.probe)], cwd=self.dir, env=dict(os.environ, TOTK_PCHTXT=str(missing)),
+                             capture_output=True, text=True, timeout=30)
+        told, reason = run.stdout.strip().splitlines()
+        self.assertEqual(run.returncode, 3, run.stdout)
+        self.assertEqual(reason, f'FAIL TOTK_PCHTXT: cannot open {missing} (No such file or directory); '
+                                 'point it at a patch file that exists, or unset it')
+        self.assertTrue(told.startswith('TOLD The patch file the environment variable TOTK_PCHTXT names cannot be used.'), told)
+
     def test_another_build_stops(self):
         code, out = self.run_patch('@nsobid-' + '00' * 20 + '\n@flag offset_shift 0x100\n@enabled\n40 aa\n@stop\n')
         self.assertEqual(code, 3, out)
         self.assertIn('another build of main', out)
+        self.assertIn('TOLD ', out)
 
     def test_bounds(self):
-        for line, ok in ((f'{IMAGE - 1:X} aa', True), (f'{IMAGE:X} aa', False), (f'{IMAGE - 1:X} aabb', False),
-                         ('FFFFFFFFFFFFFFFF aa', False), ('FFFFFFFFFFFFFFFF aabb', False)):
+        # IMAGE is key_off; IMAGE+0x4000 is patch_off (< file_size) and IMAGE+0x8000 is file_size (< size, veneer/data page).
+        for line, ok in ((f'{IMAGE - 1:X} aa', True),
+                         (f'{IMAGE:X} aa', False),
+                         (f'{IMAGE - 1:X} aabb', False),
+                         (f'{IMAGE + 0x4000:X} aa', False),
+                         (f'{IMAGE + 0x7fff:X} aa', False),
+                         (f'{IMAGE + 0x8000:X} aa', False),
+                         ('FFFFFFFFFFFFFFFF aa', False),
+                         ('FFFFFFFFFFFFFFFF aabb', False)):
             code, out = self.run_patch(HEADER + f'@enabled\n{line}\n@stop\n')
             self.assertEqual(code, 0 if ok else 3, (line, out))
             if not ok:
                 self.assertIn('malformed or outside main', out)
+
+    def test_rewritten_word_stops(self):
+        for line in ('80 00000000', '82 00', '7F 0000', '11C 0000000011111111', '2003 ff'):
+            code, out = self.run_patch(HEADER + f'@enabled\n{line}\n@stop\n')
+            self.assertEqual(code, 3, (line, out))
+            self.assertIn('touches a rewritten word of main', out)
+
+    def test_next_to_rewritten_word_is_applied(self):
+        code, out = self.run_patch(HEADER + '@enabled\n7E 0000\n84 00\n40 aabbccdd\n@stop\n')
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out.splitlines()[-1].startswith('aabbccdd'), out)
+
+    def test_missing_or_corrupt_rewritten_words_fails_closed(self):
+        folder = self.dir / 'rw-check'
+        exefs = folder / f'extracted/{self.GAME_DIR}/exefs'
+        exefs.mkdir(parents=True, exist_ok=True)
+        (exefs / 'main.build-id').write_text(BUILD_ID.hex().upper() + '\n')
+        rw_path = exefs / 'main.rewritten-words'
+        valid_patch = HEADER + '@enabled\n40 aabbccdd\n@stop\n'
+
+        # Missing main.rewritten-words fails closed.
+        rw_path.unlink(missing_ok=True)
+        code, out = self.run_patch(valid_patch, folder)
+        self.assertEqual(code, 3, out)
+        self.assertIn('cannot open', out)
+        self.assertIn('main.rewritten-words', out)
+        self.assertIn('TOLD ', out)
+
+        # Corrupt records (bad magic, wrong digest, truncated, trailing byte, unaligned, unsorted, duplicate, out of bounds).
+        bad_cases = {
+            'bad_magic': b'MNGWORD0' + DIGEST.encode() + struct.pack('<I', 0),
+            'wrong_digest': rewritten_words.encode('f' * 64, REWRITTEN),
+            'truncated': rewritten_words.encode(DIGEST, REWRITTEN)[:-4],
+            'trailing_byte': rewritten_words.encode(DIGEST, REWRITTEN) + b'\x00',
+            'unaligned': rewritten_words.encode(DIGEST, [0x81]),
+            'unsorted': rewritten_words.encode(DIGEST, [0x120, 0x80]),
+            'duplicate': rewritten_words.encode(DIGEST, [0x80, 0x80]),
+            'out_of_bounds': rewritten_words.encode(DIGEST, [IMAGE]),
+        }
+        for label, payload in bad_cases.items():
+            with self.subTest(label=label):
+                rw_path.write_bytes(payload)
+                code, out = self.run_patch(valid_patch, folder)
+                self.assertEqual(code, 3, (label, out))
+                self.assertIn('main.rewritten-words is corrupt', out)
 
     def test_bytes_that_are_not_hex_stop(self):
         for value in ('AQ', 'GG', 'aa0x', '+1'):
@@ -104,6 +176,7 @@ class PchtxtCases:
         build_id = app / f'extracted/{self.GAME_DIR}/exefs/main.build-id'
         build_id.parent.mkdir(parents=True)
         build_id.write_text(BUILD_ID.hex().upper() + '\n')
+        (build_id.parent / 'main.rewritten-words').write_bytes(rewritten_words.encode(DIGEST, REWRITTEN))
         code, out = self.run_patch(HEADER + '@enabled\n40 aabbccdd\n@stop\n', app)
         self.assertEqual(code, 0, out)
         self.assertTrue(out.splitlines()[-1].startswith('aabbccdd'), out)
@@ -172,6 +245,53 @@ class RuntimePchtxtBotw160(BotwChecks, PchtxtCases, unittest.TestCase):
     GAME_DIR = VERSION = 'botw160'
     RESERVED = 0x2c7ef90
     UPSTREAM = [(0xdddfe4, 4), (0xdde044, 16), (0xdde090, 4)]
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'the runtime builds on macOS only')
+class RuntimePchtxtBw2(PchtxtCases, unittest.TestCase):
+    """Breath of the Wild NS2 (GAME_BOTW2) compiles the reader in game_patches_ns2.c with bw2_pchtxt_sites.h."""
+    DEFINES = ['-DGAME_BOTW2=1', '-DGAME_NS2=1']
+    GAME_DIR = 'bw2'
+
+    def test_bw2_reserved_sites_stop(self):
+        for offset in (0x1220, 0x13cc988, 0xdb6df0, 0x16606d0):
+            for start in (offset, offset + 2, offset - 1):
+                code, out = self.run_patch(HEADER + f'@enabled\n{start:X} 0000\n@stop\n')
+                self.assertEqual(code, 3, (hex(start), out))
+                self.assertIn('touches a site the app patches or checks itself', out)
+
+    def test_bw2_next_to_reserved_site_is_applied(self):
+        code, out = self.run_patch(HEADER + '@enabled\n121E 0000\n1228 00\n40 aa\n@stop\n')
+        self.assertEqual(code, 0, out)
+
+    def test_bw2_reserved_table_matches_patch_sites(self):
+        sys.path.insert(0, str(ROOT / 'games/totk/scripts'))
+        import patch_sites
+        text = (ROOT / 'games/totk/runtime/bw2_pchtxt_sites.h').read_text()
+        table = re.search(r'g_pchtxt_reserved\[\] = \{(.*?)\n\};', text, re.S).group(1)
+        runtime = {o + i for o, n in ((int(a, 16), int(b, 16)) for a, b in re.findall(r'\{(0x[0-9a-f]+), (0x[0-9a-f]+)\}', table))
+                   for i in range(n)}
+        build = {s.offset + i for s in patch_sites.sites('bw2') for i in range(s.size)}
+        self.assertEqual(runtime, build)
+
+    def test_bw2_real_rewritten_words_table_blocks_rewritten_and_allows_retail(self):
+        """Load all 10,359 real rewritten-word offsets from games/botw2/assets/rewritten-words/bw2.bin."""
+        _, real_words = rewritten_words.decode((ROOT / 'games/botw2/assets/rewritten-words/bw2.bin').read_bytes())
+        self.assertGreater(len(real_words), 10000)
+        folder = self.dir / 'bw2-real-rw'
+        exefs = folder / 'extracted/bw2/exefs'
+        exefs.mkdir(parents=True, exist_ok=True)
+        (exefs / 'main.build-id').write_text(BUILD_ID.hex().upper() + '\n')
+        (exefs / 'main.rewritten-words').write_bytes(rewritten_words.encode(DIGEST, real_words))
+        # First, middle, and last rewritten words are rejected; non-rewritten retail offset 0x40 succeeds.
+        for off in (real_words[0], real_words[len(real_words) // 2], real_words[-1]):
+            code, out = self.run_patch(HEADER + f'@enabled\n{off:X} 1f2003d5\n@stop\n', folder)
+            self.assertEqual(code, 3, (hex(off), out))
+            self.assertIn('touches a rewritten word of main', out)
+        self.assertNotIn(0x40, real_words)
+        code, out = self.run_patch(HEADER + '@enabled\n40 aabbccdd\n@stop\n', folder)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out.splitlines()[-1].startswith('aabbccdd'), out)
 
 
 class MainBuildIdFile(unittest.TestCase):

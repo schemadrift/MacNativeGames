@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from tmnt_bundle import check_output, install_app, record_update_source
+from tmnt_bundle import check_installed, check_output, install_app, record_update_source
 from rewrite_modules import GAME, REPO, TOOL_SOURCES, sha256
 if str(REPO) not in sys.path:   # the repository root, after this folder's own modules
     sys.path.append(str(REPO))
@@ -68,7 +68,7 @@ def update(app, work):
         seed = generated / 'shader-seed'
         if seed.exists(): shutil.rmtree(seed)
         subprocess.run(['cp', '-cR', str(resources / 'build/shader-seed') + '/', str(seed)], check=True)
-        mac_pipelines(generated / 'tmnt-native', resources / 'rewritten', generated)
+        made = mac_pipelines(generated / 'tmnt-native', resources / 'rewritten', generated)
         # APFS cloning preserves game bytes, translations and their identity.
         with tempfile.TemporaryDirectory(prefix='.tmnt-update-', dir=app.parent) as temp:
             partial = Path(temp) / app.name
@@ -76,8 +76,9 @@ def update(app, work):
             target = partial / 'Contents/Resources/game/build/tmnt-native'
             shutil.copy2(generated / 'tmnt-native', target)
             archive = partial / 'Contents/Resources/game/build/pipeline-archive'
-            shutil.rmtree(archive)
-            shutil.copytree(generated / 'pipeline-archive', archive)
+            shutil.rmtree(archive, ignore_errors=True)   # none when its last packaging could not make one
+            if made:
+                shutil.copytree(made, archive)
             for name in ('pso_manifest.tsv', 'shader-map.tsv'):
                 shutil.copy2(generated / name, partial / 'Contents/Resources/game/build' / name)
             # Do not retain the resolver's intermediate title list from older updates.
@@ -93,5 +94,7 @@ def update(app, work):
             manifest.write_text(json.dumps(data, indent=2) + '\n')
             subprocess.run(['codesign', '--force', '--sign', '-', f'-r=designated => identifier "{info["CFBundleIdentifier"]}"', str(partial)], check=True)
             wait_until_closed(app)
-            install_app(partial, app)
+            replaced = []
+            install_app(partial, app, remove=replaced.append)
+            check_installed(app, work / 'logs', replaced)
     print(f'TMNT runtime updated: {app}')

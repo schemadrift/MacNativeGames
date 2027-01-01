@@ -1,6 +1,6 @@
 /* Switch 2 SDK calls that go through services this host does not serve (GAME_NS2; docs/ns2-port.md). Each is what an offline
-   Mac has to report: no HDR or VRR output, no Joy-Con 2 mouse sensor, no GameShare guest, a fixed graphics scale tier. The
-   behaviour is ported from seedds/nxnative (MIT): commit 8dd0c98a (dm/host/hle_misc.c, hle_hid.c, hle_oe.c, hle_audren.c,
+   Mac has to report: no HDR or VRR output, no Joy-Con 2 mouse sensor, a fixed graphics scale tier (GameShare: console_pages.c).
+   The behaviour is ported from seedds/nxnative (MIT): commit 8dd0c98a (dm/host/hle_misc.c, hle_hid.c, hle_oe.c, hle_audren.c,
    dm/gfx/hle_vi.c) and its nv::InitCheck (dm/gfx/hle_nv.c), all found on Donkey Kong Bananza. They are matched by the
    game's imports (runtime_override, services.c), like every other host function here. */
 #include "runtime.h"
@@ -14,8 +14,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
-/* Fortune's Weave's movies are AV1 (GAME_FEFW, decoded by dav1d in ns2_vd_decode); the other NS2 games link no dav1d. */
+/* Fortune's Weave's movies are AV1 (GAME_FEFW): decoded on Apple M3+ hardware VideoToolbox with automatic dav1d
+   software fallback (M1/M2, refused streams, or FEFW_AV1_DAV1D=1). Other NS2 games link no dav1d. */
 #if defined(GAME_FEFW)
+#include <CoreMedia/CoreMedia.h>
+#include <dispatch/dispatch.h>
+#include <VideoToolbox/VideoToolbox.h>
 #include <dav1d/dav1d.h>
 #define HAVE_DAV1D 1
 #endif
@@ -75,27 +79,6 @@ static void jcms_fini(void) {}
 static uint32_t jcms_handle(const uint32_t *id, const uint32_t *type) { return (*id & 0xff) | (*type & 0xff) << 8; }
 static void jcms_start_stop(const uint32_t *h) { (void)h; }
 static int jcms_states(void *out, int n, const uint32_t *h) { (void)out; (void)n; (void)h; return 0; }
-
-/* ---------- streamplay: GameShare / GameChat streaming (stpl:u) ----------
-   Bananza initializes it at boot. The host streams to nobody: the library is ready, no session is open and no guest is
-   connected, so every guest query has nothing to report. Opening a session is a player action and stays unhooked. */
-static uint32_t stpl_mem_size(int type, int mode, int n) { (void)type; (void)mode; (void)n; return 0x1000; }   /* PokeDinner answers 0 (stpl:u command 300); the page Bananza was played with stays (Pokopia runs with either) */
-static Result stpl_init(int type, int mode, void *work, size_t size) { (void)type; (void)mode; (void)work; (void)size; return RES_OK; }
-static void stpl_fini(void) {}
-static uint8_t stpl_event[0x80] __attribute__((aligned(16)));   /* the connection state event: bound, never signaled */
-static void *stpl_conn_event(void) { static atomic_int bound; if (!atomic_exchange(&bound, 1)) hle_bind_system_event(stpl_event, 0); return stpl_event; }
-static void stpl_conn_state(uint32_t *s) { *s = 0; }   /* not connected */
-static _Atomic uint32_t stpl_styles, stpl_hold;
-static void stpl_set_styles(uint32_t s) { stpl_styles = s; }
-static uint32_t stpl_get_styles(void) { return stpl_styles; }
-static void stpl_set_hold(uint32_t t) { stpl_hold = t; }
-static uint32_t stpl_get_hold(void) { return stpl_hold; }
-static void stpl_hid_features(uint32_t s) { (void)s; }
-static uint32_t stpl_pad_style(const void *id) { (void)id; return 0; }
-static int stpl_none3(void *out, int n, const void *id) { (void)out; (void)n; (void)id; return 0; }
-static int stpl_none4(void *h, int n, const void *id, uint32_t style) { (void)h; (void)n; (void)id; (void)style; return 0; }
-static void stpl_vib_info(uint64_t *info, const void *h) { (void)h; *info = 0; }
-static uint32_t stpl_jcms_handle(const void *id, const void *type) { (void)id; (void)type; return 0; }
 
 /* ---------- oe: the graphics scale (through am's IGraphicsScalingParametersFunctions, a session the host never opened) ----------
    The SDK maps the parameter's first word 10 / 20 / 30 to scale 0 / 1 / 2; Bananza keeps it as a draw-size tier. Which tier
@@ -244,8 +227,8 @@ static Result to_posix(int *count, int64_t *out, int n, const CalendarTime *ct) 
 
 /* ---------- More of the Switch 2 SDK (Pokemon Pokopia; from xFractals/pokopia-native's nxnative patch, MIT) ----------
    The Joy-Con 2 mouse (Nmouse) and its sensor: none on the host. The hid library's vibration classes (players, targets,
-   converters, node connections): inert, as the game's rumble files have no host device yet. GameShare sessions: none.
-   The server environment is production (0). */
+   converters, node connections): inert, as the game's rumble files have no host device yet. The server environment
+   is production (0). */
 static Result ok_result(void) { return RES_OK; }
 static void no_op(void) {}
 static uint64_t zero_word(void) { return 0; }
@@ -255,17 +238,16 @@ static Result zero_out32(uint32_t *out) { if (out) *out = 0; return RES_OK; }
 static Result jcms_state(uint8_t *out, const void *h) { (void)h; if (out) memset(out, 0, 32); return RES_OK; }
 static Result album_fail(void) { return 0x1u; }
 static void app_error(const void *arg) { (void)arg; fprintf(stderr, "[ns2] err::ShowApplicationError: the error applet is not shown\n"); }
-static Result stpl_nickname(char *out) { if (out) *out = 0; return RES_OK; }
-static Result stpl_open_session(uint8_t *info, const void *cfg) { (void)cfg; if (info) memset(info, 0, 0x40); return RES_OK; }
 
 /* ---------- movie::VideoFrame / movie::VideoDecoder (Fire Emblem Fortune's Weave; Switch 2)
    These symbols are strong imports from main and are not defined by sdk/subsdk0. The older
    movie::Decoder host (movie_host.c) only matches that class name prefix, so FEFW's Video*
    API is served here. Object layouts are unknown: state lives in side tables keyed by `this`.
-   Events are bound and never signaled; AcquireVideoFrame fails so cutscene loops stay idle. */
+   The input event advertises queue space. Output requires a free frame and a due picture. */
 enum { NS2_MOVIE_VF = 64, NS2_MOVIE_VD = 8, NS2_MOVIE_Q = 16 };
 typedef struct {
     Dav1dPicture pic;
+    CVPixelBufferRef cv_pic;
     int has_pic;
     int64_t ts_ns;
     uint8_t eos;
@@ -280,6 +262,7 @@ typedef struct {
     int busy;
 #ifdef HAVE_DAV1D
     Dav1dPicture pic;
+    CVPixelBufferRef cv_pic;
     int has_pic;
 #endif
 } Ns2VideoFrame;
@@ -296,9 +279,16 @@ typedef struct {
     int mu_init;
 #ifdef HAVE_DAV1D
     Dav1dContext *dav1d;
+    uint8_t vt_seq[512];
+    size_t vt_nseq;
+    CMVideoFormatDescriptionRef vt_fd;
+    VTDecompressionSessionRef vt_vs;
+    CVPixelBufferRef vt_got;
+    int vt_soft;           /* 1: decode with dav1d (no HW AV1, FEFW_AV1_DAV1D=1, or VT refused stream) */
     Ns2MoviePic q[NS2_MOVIE_Q];
     int q_head, q_count;
     Ns2MovieClock clock;   /* the movie's own wall clock: ns2_vd_acquire shows a picture when its timestamp is due */
+    int64_t last_pts;      /* detect a loop without Flush */
     uint64_t dropped;      /* pictures recycled because the queue fell behind that clock */
 #endif
 } Ns2VideoDecoder;
@@ -370,6 +360,289 @@ static int movie_sync(void) {
 #ifdef HAVE_DAV1D
 static inline uint8_t ns2_clamp_u8(int v) {
     return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+static void ns2_pic_release(Dav1dPicture *pic, CVPixelBufferRef *cv_pic, int *has_pic) {
+    if (cv_pic && *cv_pic) { CVPixelBufferRelease(*cv_pic); *cv_pic = NULL; }
+    if (has_pic && *has_pic) {
+        if (pic && pic->data[0]) dav1d_picture_unref(pic);
+        *has_pic = 0;
+    }
+}
+
+/* ---------- Hardware VideoToolbox AV1 decode (Apple M3+), adapted from seedds/nxnative hle_movie_av1.c (MIT) ---------- */
+static int ns2_hw_av1(void) {
+    const char *e = getenv("FEFW_AV1_DAV1D");
+    if (!e || !*e) e = getenv("DM_AV1_DAV1D");
+    if (e && *e && *e != '0') return 0;
+    return VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) ? 1 : 0;
+}
+
+typedef struct { const uint8_t *p; size_t n, bit; int bad; } ns2_av1_bits;
+static uint32_t ns2_av1_rb(ns2_av1_bits *b, unsigned n) {
+    uint32_t v = 0;
+    if (b->bit + n > b->n * 8) { b->bad = 1; return 0; }
+    while (n--) { v = (v << 1) | ((b->p[b->bit / 8] >> (7 - (b->bit % 8))) & 1u); b->bit++; }
+    return v;
+}
+static void ns2_av1_uvlc(ns2_av1_bits *b) {
+    unsigned z = 0;
+    while (!b->bad && !ns2_av1_rb(b, 1)) if (++z >= 32) return;
+    if (z < 32) (void)ns2_av1_rb(b, z);
+}
+static size_t ns2_av1_leb128(const uint8_t *p, size_t n, uint64_t *v) {
+    *v = 0;
+    for (size_t i = 0; i < n && i < 8; i++) {
+        *v |= (uint64_t)(p[i] & 0x7fu) << (i * 7);
+        if (!(p[i] & 0x80u)) return i + 1;
+    }
+    return 0;
+}
+static int ns2_av1_build_av1c(const uint8_t *obu, size_t n, uint8_t c[4], int *w, int *h) {
+    if (n < 2 || ((obu[0] >> 3) & 15u) != 1u || !(obu[0] & 2u)) return 0;
+    size_t at = (obu[0] & 4u) ? 2 : 1;
+    uint64_t size = 0;
+    size_t l = at < n ? ns2_av1_leb128(obu + at, n - at, &size) : 0;
+    if (!l || size > n - at - l) return 0;
+    ns2_av1_bits b = { obu + at + l, (size_t)size, 0, 0 };
+    unsigned profile = ns2_av1_rb(&b, 3);
+    (void)ns2_av1_rb(&b, 1);
+    unsigned reduced = ns2_av1_rb(&b, 1), level = 0, tier = 0, dec_model = 0, delay_len = 0;
+    if (reduced) {
+        level = ns2_av1_rb(&b, 5);
+    } else {
+        if (ns2_av1_rb(&b, 1)) {
+            (void)ns2_av1_rb(&b, 32); (void)ns2_av1_rb(&b, 32);
+            if (ns2_av1_rb(&b, 1)) ns2_av1_uvlc(&b);
+            if ((dec_model = ns2_av1_rb(&b, 1))) { delay_len = ns2_av1_rb(&b, 5) + 1; (void)ns2_av1_rb(&b, 32); (void)ns2_av1_rb(&b, 5); (void)ns2_av1_rb(&b, 5); }
+        }
+        unsigned disp_delay = ns2_av1_rb(&b, 1), points = ns2_av1_rb(&b, 5) + 1;
+        for (unsigned i = 0; i < points && !b.bad; i++) {
+            (void)ns2_av1_rb(&b, 12);
+            unsigned lv = ns2_av1_rb(&b, 5), t = lv > 7 ? ns2_av1_rb(&b, 1) : 0;
+            if (!i) { level = lv; tier = t; }
+            if (dec_model && ns2_av1_rb(&b, 1)) { (void)ns2_av1_rb(&b, delay_len); (void)ns2_av1_rb(&b, delay_len); (void)ns2_av1_rb(&b, 1); }
+            if (disp_delay && ns2_av1_rb(&b, 1)) (void)ns2_av1_rb(&b, 4);
+        }
+    }
+    unsigned wb = ns2_av1_rb(&b, 4) + 1, hb = ns2_av1_rb(&b, 4) + 1;
+    *w = (int)ns2_av1_rb(&b, wb) + 1;
+    *h = (int)ns2_av1_rb(&b, hb) + 1;
+    if (!reduced && ns2_av1_rb(&b, 1)) { (void)ns2_av1_rb(&b, 4); (void)ns2_av1_rb(&b, 3); }
+    (void)ns2_av1_rb(&b, 3);
+    if (!reduced) {
+        (void)ns2_av1_rb(&b, 4);
+        unsigned order_hint = ns2_av1_rb(&b, 1);
+        if (order_hint) (void)ns2_av1_rb(&b, 2);
+        unsigned tools = ns2_av1_rb(&b, 1) ? 2 : ns2_av1_rb(&b, 1);
+        if (tools && !ns2_av1_rb(&b, 1)) (void)ns2_av1_rb(&b, 1);
+        if (order_hint) (void)ns2_av1_rb(&b, 3);
+    }
+    (void)ns2_av1_rb(&b, 3);
+    unsigned hbd = ns2_av1_rb(&b, 1), twelve = (profile == 2 && hbd) ? ns2_av1_rb(&b, 1) : 0;
+    unsigned mono = (profile == 1) ? 0 : ns2_av1_rb(&b, 1);
+    unsigned cp = 2, tc = 2, mc = 2, ssx = 1, ssy = 1, pos = 0;
+    if (ns2_av1_rb(&b, 1)) { cp = ns2_av1_rb(&b, 8); tc = ns2_av1_rb(&b, 8); mc = ns2_av1_rb(&b, 8); }
+    if (!mono) {
+        if (cp == 1 && tc == 13 && mc == 0) { ssx = 0; ssy = 0; }
+        else {
+            (void)ns2_av1_rb(&b, 1);
+            if (profile == 1) { ssx = 0; ssy = 0; }
+            else if (profile == 2) {
+                if (twelve) { ssx = ns2_av1_rb(&b, 1); ssy = ssx ? ns2_av1_rb(&b, 1) : 0; }
+                else { ssx = 1; ssy = 0; }
+            }
+            if (ssx && ssy) pos = ns2_av1_rb(&b, 2);
+        }
+    }
+    if (b.bad || *w <= 0 || *h <= 0) return 0;
+    c[0] = 0x81u;
+    c[1] = (uint8_t)((profile << 5) | (level & 31u));
+    c[2] = (uint8_t)((tier << 7) | (hbd << 6) | (twelve << 5) | (mono << 4) | (ssx << 3) | (ssy << 2) | pos);
+    c[3] = 0;
+    return 1;
+}
+static const uint8_t *ns2_av1_find_seq(const uint8_t *p, size_t n, size_t *len) {
+    for (size_t i = 0; i < n;) {
+        if (!(p[i] & 2u)) return NULL;
+        size_t hdr = (p[i] & 4u) ? 2 : 1;
+        uint64_t size = 0;
+        size_t l = i + hdr < n ? ns2_av1_leb128(p + i + hdr, n - i - hdr, &size) : 0;
+        if (!l || size > n - i - hdr - l) return NULL;
+        if (((p[i] >> 3) & 15u) == 1u) { *len = hdr + l + (size_t)size; return p + i; }
+        i += hdr + l + (size_t)size;
+    }
+    return NULL;
+}
+static void ns2_vt_close(Ns2VideoDecoder *d) {
+    if (!d) return;
+    if (d->vt_vs) {
+        VTDecompressionSessionWaitForAsynchronousFrames(d->vt_vs);
+        VTDecompressionSessionInvalidate(d->vt_vs);
+        CFRelease(d->vt_vs);
+        d->vt_vs = NULL;
+    }
+    if (d->vt_fd) { CFRelease(d->vt_fd); d->vt_fd = NULL; }
+    if (d->vt_got) { CVPixelBufferRelease(d->vt_got); d->vt_got = NULL; }
+    d->vt_nseq = 0;
+}
+static void ns2_vt_on_frame(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CVImageBufferRef img, CMTime pts, CMTime dur) {
+    (void)src; (void)fl; (void)pts; (void)dur;
+    Ns2VideoDecoder *d = (Ns2VideoDecoder *)ref;
+    if (st != noErr || !img) return;
+    if (d->vt_got) CVPixelBufferRelease(d->vt_got);
+    d->vt_got = CVPixelBufferRetain(img);
+}
+static int ns2_vt_open(Ns2VideoDecoder *d, const uint8_t *seq, size_t n) {
+    ns2_vt_close(d);
+    uint8_t rec[4 + sizeof d->vt_seq];
+    int w = 0, h = 0;
+    if (n > sizeof d->vt_seq || !ns2_av1_build_av1c(seq, n, rec, &w, &h)) return 0;
+    memcpy(rec + 4, seq, n);
+    CFDataRef data = CFDataCreate(NULL, rec, (CFIndex)(4 + n));
+    const void *ak[] = { CFSTR("av1C") }, *av[] = { data };
+    CFDictionaryRef atoms = CFDictionaryCreate(NULL, ak, av, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFRelease(data);
+    const void *ek[] = { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms }, *ev[] = { atoms };
+    CFDictionaryRef ext = CFDictionaryCreate(NULL, ek, ev, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFRelease(atoms);
+    OSStatus st = CMVideoFormatDescriptionCreate(NULL, kCMVideoCodecType_AV1, w, h, ext, &d->vt_fd);
+    CFRelease(ext);
+    if (st != noErr) { d->vt_fd = NULL; return 0; }
+    int32_t pf = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt32Type, &pf);
+    const void *k[] = { kCVPixelBufferPixelFormatTypeKey }, *v[] = { num };
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFRelease(num);
+    VTDecompressionOutputCallbackRecord cb = { ns2_vt_on_frame, d };
+    st = VTDecompressionSessionCreate(NULL, d->vt_fd, NULL, attrs, &cb, &d->vt_vs);
+    CFRelease(attrs);
+    if (st != noErr) { ns2_vt_close(d); return 0; }
+    memcpy(d->vt_seq, seq, n);
+    d->vt_nseq = n;
+    static int once;
+    if (!once++) fprintf(stderr, "[ns2] AV1: VideoToolbox hardware decoding %dx%d (profile %u level %u)\n", w, h, (unsigned)(rec[1] >> 5), (unsigned)(rec[1] & 31u));
+    return 1;
+}
+static int ns2_vt_decode_unit(Ns2VideoDecoder *d, const uint8_t *data, size_t n, CVPixelBufferRef *out_pic) {
+    *out_pic = NULL;
+    size_t slen = 0;
+    const uint8_t *seq = ns2_av1_find_seq(data, n, &slen);
+    if (seq && (slen != d->vt_nseq || memcmp(seq, d->vt_seq, slen) != 0)) {
+        if (!ns2_vt_open(d, seq, slen)) return 0;
+    }
+    if (!d->vt_vs || !d->vt_fd) return 0;
+    CMBlockBufferRef bb = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(NULL, (void *)data, n, kCFAllocatorNull, NULL, 0, n, 0, &bb);
+    if (st != noErr || !bb) return 0;
+    CMSampleBufferRef sb = NULL;
+    size_t sz = n;
+    st = CMSampleBufferCreateReady(NULL, bb, d->vt_fd, 1, 0, NULL, 1, &sz, &sb);
+    CFRelease(bb);
+    if (st != noErr || !sb) return 0;
+    if (d->vt_got) { CVPixelBufferRelease(d->vt_got); d->vt_got = NULL; }
+    st = VTDecompressionSessionDecodeFrame(d->vt_vs, sb, 0, NULL, NULL);
+    CFRelease(sb);
+    if (st != noErr) {
+        fprintf(stderr, "[ns2] AV1: VideoToolbox decode error %d, falling back to dav1d\n", (int)st);
+        ns2_vt_close(d);
+        return 0;
+    }
+    *out_pic = d->vt_got;
+    d->vt_got = NULL;
+    return 1;
+}
+static void ns2_movie_nv12_to_rgba(const uint8_t *y_base, size_t ys, const uint8_t *uv_base, size_t uvs, uint32_t w, uint32_t h, uint8_t *dst) {
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *py = y_base + (size_t)y * ys;
+        const uint8_t *puv = uv_base + (size_t)(y >> 1) * uvs;
+        uint8_t *out = dst + (size_t)y * w * 4;
+        uint32_t x = 0;
+        for (; x + 1 < w; x += 2) {
+            int u = (int)puv[x] - 128;
+            int v = (int)puv[x + 1] - 128;
+            int rv = 117489 * v;
+            int guv = -13975 * u - 34925 * v;
+            int bu = 138438 * u;
+            int c0 = 76309 * ((int)py[x] - 16) + 32768;
+            out[0] = ns2_clamp_u8((c0 + rv) >> 16);
+            out[1] = ns2_clamp_u8((c0 + guv) >> 16);
+            out[2] = ns2_clamp_u8((c0 + bu) >> 16);
+            out[3] = 255;
+            int c1 = 76309 * ((int)py[x + 1] - 16) + 32768;
+            out[4] = ns2_clamp_u8((c1 + rv) >> 16);
+            out[5] = ns2_clamp_u8((c1 + guv) >> 16);
+            out[6] = ns2_clamp_u8((c1 + bu) >> 16);
+            out[7] = 255;
+            out += 8;
+        }
+        if (x < w) {
+            int u = (int)puv[x & ~1u] - 128;
+            int v = (int)puv[(x & ~1u) + 1] - 128;
+            int c0 = 76309 * ((int)py[x] - 16) + 32768;
+            out[0] = ns2_clamp_u8((c0 + 117489 * v) >> 16);
+            out[1] = ns2_clamp_u8((c0 - 13975 * u - 34925 * v) >> 16);
+            out[2] = ns2_clamp_u8((c0 + 138438 * u) >> 16);
+            out[3] = 255;
+        }
+    }
+}
+static void ns2_movie_stage_cv(Ns2VideoDecoder *d, CVPixelBufferRef cv, int count_decode) {
+    if (!cv) return;
+    if (CVPixelBufferLockBaseAddress(cv, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return;
+    uint32_t w = (uint32_t)CVPixelBufferGetWidth(cv);
+    uint32_t h = (uint32_t)CVPixelBufferGetHeight(cv);
+    const uint8_t *y0 = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(cv, 0);
+    const uint8_t *uv0 = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(cv, 1);
+    size_t ys = CVPixelBufferGetBytesPerRowOfPlane(cv, 0);
+    size_t uvs = CVPixelBufferGetBytesPerRowOfPlane(cv, 1);
+    if (!y0 || !uv0 || !w || !h) { CVPixelBufferUnlockBaseAddress(cv, kCVPixelBufferLock_ReadOnly); return; }
+    uint32_t mn = 255, mx = 0, sum = 0, cnt = 0;
+    for (uint32_t gy = 0; gy < 8; gy++) {
+        uint32_t y = (gy * 2 + 1) * h / 16;
+        const uint8_t *row = y0 + (size_t)y * ys;
+        for (uint32_t gx = 0; gx < 8; gx++) {
+            uint32_t v = row[(gx * 2 + 1) * w / 16];
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+            sum += v; cnt++;
+        }
+    }
+    uint32_t avg = cnt ? sum / cnt : 0;
+    size_t bytes = (size_t)w * 4 * h;
+    pthread_mutex_lock(&ns2_movie_out.mu);
+    if (!count_decode || !ns2_movie_out.has_rgba) {
+        if (bytes > ns2_movie_out.rgba_cap) {
+            uint8_t *nb = realloc(ns2_movie_out.rgba, bytes);
+            if (nb) { ns2_movie_out.rgba = nb; ns2_movie_out.rgba_cap = bytes; }
+        }
+        if (ns2_movie_out.rgba && bytes <= ns2_movie_out.rgba_cap) {
+            ns2_movie_nv12_to_rgba(y0, ys, uv0, uvs, w, h, ns2_movie_out.rgba);
+            ns2_movie_out.rgba_w = w;
+            ns2_movie_out.rgba_h = h;
+            ns2_movie_out.has_rgba = 1;
+            if (d) ns2_movie_out.owner = d;
+        }
+    }
+    uint64_t idx = ns2_movie_out.decoded_frames;
+    int first_vis = 0;
+    if (count_decode) {
+        ns2_movie_out.decoded_frames++;
+        idx = ns2_movie_out.decoded_frames;
+        if (mx > 24) {
+            if (ns2_movie_out.nonblack_frames == 0) first_vis = 1;
+            ns2_movie_out.nonblack_frames++;
+        }
+    }
+    ns2_movie_out.last_luma_avg = avg;
+    ns2_movie_out.last_luma_max = mx;
+    pthread_cond_broadcast(&ns2_movie_out.cv);
+    pthread_mutex_unlock(&ns2_movie_out.mu);
+    CVPixelBufferUnlockBaseAddress(cv, kCVPixelBufferLock_ReadOnly);
+    if (count_decode && (idx == 1 || first_vis || (idx % 60) == 0)) {
+        fprintf(stderr, "[ns2] VideoToolbox pic #%llu %ux%u luma=%u/%u/%u%s\n",
+                (unsigned long long)idx, w, h, mn, avg, mx, first_vis ? " (first visible)" : "");
+    }
 }
 
 static void ns2_movie_sample_luma(const Dav1dPicture *pic, uint32_t *out_min, uint32_t *out_avg, uint32_t *out_max) {
@@ -778,6 +1051,18 @@ static int ns2_movie_image_init(void *image, const void *builder) {
     if (!real) real = (fn_t)runtime_symbol("_Z24nvnNativeImageInitializeP14NVNnativeImagePK21NVNnativeImageBuilder");
     return real ? real(image, builder) : 0;
 }
+static void ns2_movie_image_fini(void *image) {
+    uint32_t handle = 0;
+    if (image) memcpy(&handle, image, 4);
+    if (handle == NS2_MOVIE_IMAGE) {
+        memset(image, 0, 0x1a0);
+        return;
+    }
+    typedef void (*fn_t)(void *);
+    static fn_t real;
+    if (!real) real = (fn_t)runtime_symbol("_Z22nvnNativeImageFinalizeP14NVNnativeImage");
+    if (real) real(image);
+}
 /* The node stores the NVNtexture at +0x218. A linear RGBA8 sRGB image of the picture size, one solid
    colour, so a shown frame is distinguishable from the black clear. The decoded bitstream is not
    decoded; this only proves the picture node is sampled. */
@@ -869,10 +1154,10 @@ __attribute__((used, noinline)) static Result ns2_vf_native_body(void *self, voi
           if (id && handle) {
 #ifdef HAVE_DAV1D
               Ns2VideoFrame *vf = ns2_vf_get(self);
-              if (vf && vf->has_pic && vf->pic.data[0]) {
-                  ns2_movie_stage_pic(NULL, &vf->pic, 0);
-                  dav1d_picture_unref(&vf->pic);
-                  vf->has_pic = 0;
+              if (vf && vf->has_pic) {
+                  if (vf->cv_pic) ns2_movie_stage_cv(NULL, vf->cv_pic, 0);
+                  else if (vf->pic.data[0]) ns2_movie_stage_pic(NULL, &vf->pic, 0);
+                  ns2_pic_release(&vf->pic, &vf->cv_pic, &vf->has_pic);
               }
 #endif
               *(uint32_t *)handle = id;
@@ -888,11 +1173,64 @@ __attribute__((naked)) static Result ns2_vf_native(void *self, void *handle) {
         "b _ns2_vf_native_body\n\t");
 }
 #ifdef HAVE_DAV1D
+/* AcquireVideoFrame runs on the player's message loop. Sleeping there also
+   stalls packet submission, releases and control messages. Keep the head in
+   the queue and wake its SystemEvent at the PTS instead. The side table lives
+   longer than a decoder (including its mutex and guest event). A callback
+   must own the current ticket before touching either the event or its slot. */
+typedef struct { Ns2VideoDecoder *decoder; } MovieWake;
+static pthread_mutex_t movie_wake_mu = PTHREAD_MUTEX_INITIALIZER;
+static MovieWake *movie_wakes[NS2_MOVIE_VD];
+
+static void movie_wake_fire(void *ctx) {
+    MovieWake *wake = ctx;
+    Ns2VideoDecoder *d = wake->decoder;
+    pthread_mutex_lock(&movie_wake_mu);
+    if (movie_wakes[d - ns2_vds] == wake) {
+        movie_wakes[d - ns2_vds] = NULL;
+        hle_signal_system_event(d->out_event);
+    }
+    pthread_mutex_unlock(&movie_wake_mu);
+    free(wake);
+}
+
+/* Called under d->mu. Cancellation also waits out an in-progress signal
+   before Flush clears the event or the destructor unbinds it. */
+static void movie_wake_cancel(Ns2VideoDecoder *d) {
+    pthread_mutex_lock(&movie_wake_mu);
+    movie_wakes[d - ns2_vds] = NULL;
+    pthread_mutex_unlock(&movie_wake_mu);
+}
+
+static int movie_wake_pending(Ns2VideoDecoder *d) {
+    pthread_mutex_lock(&movie_wake_mu);
+    int pending = movie_wakes[d - ns2_vds] != NULL;
+    pthread_mutex_unlock(&movie_wake_mu);
+    return pending;
+}
+
+static int movie_wake_after(Ns2VideoDecoder *d, int64_t delay) {
+    if (!d->out_bound) return 1;  /* polling client */
+    if (movie_wake_pending(d)) return 1;
+    MovieWake *wake = malloc(sizeof *wake);
+    if (!wake) return 0;
+    wake->decoder = d;
+    ns2_clear_event(d->out_event);
+    pthread_mutex_lock(&movie_wake_mu);
+    movie_wakes[d - ns2_vds] = wake;
+    pthread_mutex_unlock(&movie_wake_mu);
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, delay),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), wake, movie_wake_fire);
+    return 1;
+}
+
 static void ns2_vd_clear_queues(Ns2VideoDecoder *d) {
     if (!d) return;
+    movie_wake_cancel(d);
+    d->last_pts = 0;
     while (d->q_count > 0) {
         Ns2MoviePic *s = &d->q[d->q_head];
-        if (s->has_pic) dav1d_picture_unref(&s->pic);
+        ns2_pic_release(&s->pic, &s->cv_pic, &s->has_pic);
         memset(s, 0, sizeof *s);
         d->q_head = (d->q_head + 1) % NS2_MOVIE_Q;
         d->q_count--;
@@ -900,18 +1238,19 @@ static void ns2_vd_clear_queues(Ns2VideoDecoder *d) {
     for (int i = 0; i < d->nframes; i++) {
         Ns2VideoFrame *vf = ns2_vf_get(d->frames[i]);
         if (vf) {
-            if (vf->has_pic) { dav1d_picture_unref(&vf->pic); vf->has_pic = 0; }
+            ns2_pic_release(&vf->pic, &vf->cv_pic, &vf->has_pic);
             vf->busy = 0;
         }
     }
 }
 
-static int ns2_vd_push_slot(Ns2VideoDecoder *d, Dav1dPicture *pic, int64_t ts_ns, uint8_t eos) {
+static int ns2_vd_push_slot(Ns2VideoDecoder *d, Dav1dPicture *pic, CVPixelBufferRef cv_pic, int64_t ts_ns, uint8_t eos) {
     if (!d || d->q_count >= NS2_MOVIE_Q) return 0;
     int tail = (d->q_head + d->q_count) % NS2_MOVIE_Q;
     Ns2MoviePic *s = &d->q[tail];
     memset(s, 0, sizeof *s);
-    if (pic) { s->pic = *pic; s->has_pic = 1; }
+    if (cv_pic) { s->cv_pic = cv_pic; s->has_pic = 1; }
+    else if (pic) { s->pic = *pic; s->has_pic = 1; }
     s->ts_ns = ts_ns;
     s->eos = eos;
     d->q_count++;
@@ -930,6 +1269,7 @@ static void ns2_vd_dtor(void *self) {
     ns2_vd_clear_queues(d);
     if (d->mu_init) pthread_mutex_unlock(&d->mu);
     ns2_dav1d_release_owner(d);
+    ns2_vt_close(d);
     if (d->dav1d) dav1d_close(&d->dav1d);
 #endif
     /* Finalize 与 Initialize 可循环复用同一 side-table 槽：必须先销毁 SDK 内核
@@ -970,8 +1310,10 @@ static Result ns2_vd_init(void *self, void *work, size_t n, uint32_t mime, uint3
     ns2_movie_out.last_luma_avg = 0;
     ns2_movie_out.last_luma_max = 0;
     pthread_mutex_unlock(&ns2_movie_out.mu);
+    ns2_vt_close(d);
+    d->vt_soft = !ns2_hw_av1();
     if (d->dav1d) dav1d_close(&d->dav1d);
-    (void)ns2_dav1d_open(d);
+    if (d->vt_soft) (void)ns2_dav1d_open(d);
 #endif
     if (d->in_bound) ns2_clear_event(d->in_event);
     if (d->out_bound) ns2_clear_event(d->out_event);
@@ -1035,6 +1377,8 @@ static Result ns2_vd_flush(void *self) {
         pthread_mutex_lock(&d->mu);
         ns2_vd_clear_queues(d);
         d->clock = (Ns2MovieClock){0};   /* after a seek the clock anchors on the picture that plays next */
+        if (d->vt_vs) VTDecompressionSessionWaitForAsynchronousFrames(d->vt_vs);
+        if (d->vt_got) { CVPixelBufferRelease(d->vt_got); d->vt_got = NULL; }
         if (d->dav1d) dav1d_flush(d->dav1d);
         pthread_mutex_unlock(&d->mu);
     }
@@ -1077,42 +1421,60 @@ static Result ns2_vd_decode(void *self, const void *buf) {
         size_t cap = (size_t)w[1], filled = (size_t)w[2];
         int64_t ts_ns = (int64_t)w[3];
         uint32_t flags = (uint32_t)w[4];
-        if (data && filled > 0 && filled <= cap && filled <= (32u << 20) && ns2_dav1d_open(dec)) {
-            Dav1dData dd;
-            memset(&dd, 0, sizeof dd);
-            uint8_t *dst = dav1d_data_create(&dd, filled);
-            if (dst) {
-                memcpy(dst, data, filled);
-                dd.m.timestamp = ts_ns;
-                int tries = 0;
-                while (dd.sz > 0 && tries++ < 16) {
-                    int sr = dav1d_send_data(dec->dav1d, &dd);
-                    if (sr < 0 && sr != DAV1D_ERR(EAGAIN)) {
-                        static int errs;
-                        if (errs++ < 8) fprintf(stderr, "[ns2] dav1d_send_data err=%d at sample #%ld (sz=%zu)\n", sr, k, filled);
-                        break;
+        if (data && filled > 0 && filled <= cap && filled <= (32u << 20)) {
+            int handled_hw = 0;
+            if (!dec->vt_soft) {
+                CVPixelBufferRef cv = NULL;
+                if (ns2_vt_decode_unit(dec, data, filled, &cv)) {
+                    handled_hw = 1;
+                    if (cv) {
+                        ns2_movie_stage_cv(dec, cv, 1);
+                        pthread_mutex_lock(&dec->mu);
+                        int ok = ns2_vd_push_slot(dec, NULL, cv, ts_ns, 0);
+                        pthread_mutex_unlock(&dec->mu);
+                        if (!ok) CVPixelBufferRelease(cv);
                     }
-                    for (;;) {
-                        Dav1dPicture pic;
-                        memset(&pic, 0, sizeof pic);
-                        int gr = dav1d_get_picture(dec->dav1d, &pic);
-                        if (gr == 0) {
-                            ns2_movie_stage_pic(dec, &pic, 1);
-                            pthread_mutex_lock(&dec->mu);
-                            int ok = ns2_vd_push_slot(dec, &pic, pic.m.timestamp, 0);
-                            pthread_mutex_unlock(&dec->mu);
-                            if (!ok) dav1d_picture_unref(&pic);
-                        } else {
-                            if (gr != DAV1D_ERR(EAGAIN)) {
-                                static int gerrs;
-                                if (gerrs++ < 8) fprintf(stderr, "[ns2] dav1d_get_picture err=%d at sample #%ld\n", gr, k);
-                            }
+                } else {
+                    dec->vt_soft = 1;
+                }
+            }
+            if (!handled_hw && ns2_dav1d_open(dec)) {
+                Dav1dData dd;
+                memset(&dd, 0, sizeof dd);
+                uint8_t *dst = dav1d_data_create(&dd, filled);
+                if (dst) {
+                    memcpy(dst, data, filled);
+                    dd.m.timestamp = ts_ns;
+                    int tries = 0;
+                    while (dd.sz > 0 && tries++ < 16) {
+                        int sr = dav1d_send_data(dec->dav1d, &dd);
+                        if (sr < 0 && sr != DAV1D_ERR(EAGAIN)) {
+                            static int errs;
+                            if (errs++ < 8) fprintf(stderr, "[ns2] dav1d_send_data err=%d at sample #%ld (sz=%zu)\n", sr, k, filled);
                             break;
                         }
+                        for (;;) {
+                            Dav1dPicture pic;
+                            memset(&pic, 0, sizeof pic);
+                            int gr = dav1d_get_picture(dec->dav1d, &pic);
+                            if (gr == 0) {
+                                ns2_movie_stage_pic(dec, &pic, 1);
+                                pthread_mutex_lock(&dec->mu);
+                                int ok = ns2_vd_push_slot(dec, &pic, NULL, pic.m.timestamp, 0);
+                                pthread_mutex_unlock(&dec->mu);
+                                if (!ok) dav1d_picture_unref(&pic);
+                            } else {
+                                if (gr != DAV1D_ERR(EAGAIN)) {
+                                    static int gerrs;
+                                    if (gerrs++ < 8) fprintf(stderr, "[ns2] dav1d_get_picture err=%d at sample #%ld\n", gr, k);
+                                }
+                                break;
+                            }
+                        }
+                        if (sr == 0) break;
                     }
-                    if (sr == 0) break;
+                    if (dd.sz > 0) dav1d_data_unref(&dd);
                 }
-                if (dd.sz > 0) dav1d_data_unref(&dd);
             }
         }
         if ((flags & 0x8u) && dec->dav1d) {
@@ -1123,23 +1485,23 @@ static Result ns2_vd_decode(void *self, const void *buf) {
                 if (gr != 0) break;
                 ns2_movie_stage_pic(dec, &pic, 1);
                 pthread_mutex_lock(&dec->mu);
-                int ok = ns2_vd_push_slot(dec, &pic, pic.m.timestamp, 0);
+                int ok = ns2_vd_push_slot(dec, &pic, NULL, pic.m.timestamp, 0);
                 pthread_mutex_unlock(&dec->mu);
                 if (!ok) dav1d_picture_unref(&pic);
             }
             pthread_mutex_lock(&dec->mu);
-            (void)ns2_vd_push_slot(dec, NULL, ts_ns, 1);
+            (void)ns2_vd_push_slot(dec, NULL, NULL, ts_ns, 1);
             pthread_mutex_unlock(&dec->mu);
         } else if (flags & 0x8u) {
             pthread_mutex_lock(&dec->mu);
-            (void)ns2_vd_push_slot(dec, NULL, ts_ns, 1);
+            (void)ns2_vd_push_slot(dec, NULL, NULL, ts_ns, 1);
             pthread_mutex_unlock(&dec->mu);
         }
         pthread_mutex_lock(&dec->mu);
-        int qn = dec->q_count;
+        if (dec->q_count && dec->out_bound && !movie_wake_pending(dec))
+            hle_signal_system_event(dec->out_event);
+        if (dec->q_count >= 8 && dec->in_bound) ns2_clear_event(dec->in_event);
         pthread_mutex_unlock(&dec->mu);
-        if (qn > 0 && dec->out_bound) hle_signal_system_event(dec->out_event);
-        if (qn >= 8 && dec->in_bound) ns2_clear_event(dec->in_event);
     }
 #endif
     return RES_OK;
@@ -1170,12 +1532,14 @@ static Result ns2_vd_acquire(void *self, void **out) {
     /* The movie's own wall clock, from the first picture's timestamp: the clip is 30 fps content and the game loop is
        held at 60 during it (runtime_cutscene_fps), so a picture is handed over when its timestamp is due. */
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!d->clock.started && d->q_count > 0) {
+    if (free_idx >= 0 && d->q_count > 0) {
         Ns2MoviePic *h = &d->q[d->q_head];
+        if (h->has_pic && d->clock.started && h->ts_ns < d->last_pts)
+            d->clock = (Ns2MovieClock){0};
         if (h->has_pic) ns2_movie_clock_start(&d->clock, now, h->ts_ns);
     }
     for (;;) {
-        if (d->q_count == 0 || !d->clock.started || !movie_sync()) break;
+        if (free_idx < 0 || d->q_count == 0 || !d->clock.started || !movie_sync()) break;
         int64_t target = ns2_movie_clock_target(&d->clock, now);
         Ns2MoviePic *h = &d->q[d->q_head];
         /* Behind the clock: recycle the pictures the game can no longer show in time, so the one it takes next is the
@@ -1183,25 +1547,18 @@ static Result ns2_vd_acquire(void *self, void **out) {
         if (d->q_count > 1 && h->has_pic && !h->eos) {
             Ns2MoviePic *nx = &d->q[(d->q_head + 1) % NS2_MOVIE_Q];
             if (nx->has_pic && !nx->eos && nx->ts_ns > h->ts_ns && nx->ts_ns <= target) {
-                dav1d_picture_unref(&h->pic); memset(h, 0, sizeof *h);
+                ns2_pic_release(&h->pic, &h->cv_pic, &h->has_pic); memset(h, 0, sizeof *h);
                 d->q_head = (d->q_head + 1) % NS2_MOVIE_Q; d->q_count--; d->dropped++;
                 continue;
             }
         }
         if (!h->has_pic || h->eos || h->ts_ns <= target) break;   // due, or nothing to wait for
-        int64_t remain = h->ts_ns - target;                       // how long this picture is early
-        if (remain > 50000000ll) break;      // a gap of over 50 ms is not pacing: hand it over rather than stall here
-        pthread_mutex_unlock(&d->mu);        // wait it out with the lock off, so Release and DecodeAsync keep running
-        struct timespec sl = { .tv_sec = remain / 1000000000ll, .tv_nsec = remain % 1000000000ll };
-        nanosleep(&sl, NULL);
-        pthread_mutex_lock(&d->mu);
-        now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        for (int i = 0; i < d->nframes; i++) {                   // a frame may have been released while we waited
-            Ns2VideoFrame *cand = ns2_vf_get(d->frames[i]);
-            if (cand && !cand->busy) { free_idx = i; break; }
-        }
-        if (free_idx < 0) break;
+        uint64_t remain = (uint64_t)h->ts_ns - (uint64_t)target;
+        if (remain > 50000000 || !movie_wake_after(d, (int64_t)remain)) break;
+        pthread_mutex_unlock(&d->mu);
+        return 0x7bu;   /* same try-again result as an empty queue */
     }
+    movie_wake_cancel(d);
     if (free_idx < 0 || (d->q_count == 0 && !(want > 0 && d->acquired >= want))) {
         if (d->out_bound) ns2_clear_event(d->out_event);
         pthread_mutex_unlock(&d->mu);
@@ -1213,19 +1570,20 @@ static Result ns2_vd_acquire(void *self, void **out) {
     int have_slot = 0;
     if (d->q_count > 0) {
         slot = d->q[d->q_head];
+        if (slot.has_pic) d->last_pts = slot.ts_ns;
         memset(&d->q[d->q_head], 0, sizeof slot);
         d->q_head = (d->q_head + 1) % NS2_MOVIE_Q;
         d->q_count--;
         have_slot = 1;
     }
     if (fd) {
-        if (fd->has_pic) { dav1d_picture_unref(&fd->pic); fd->has_pic = 0; }
-        if (have_slot && slot.has_pic) { fd->pic = slot.pic; fd->has_pic = 1; }
+        ns2_pic_release(&fd->pic, &fd->cv_pic, &fd->has_pic);
+        if (have_slot && slot.has_pic) { fd->pic = slot.pic; fd->cv_pic = slot.cv_pic; fd->has_pic = 1; }
         fd->timestamp = have_slot ? slot.ts_ns : (int64_t)d->acquired * 33333333ll;
         fd->eos = (have_slot ? slot.eos : 0) || (want > 0 && d->acquired + 1 >= want);
         fd->busy = 1;
     } else if (have_slot && slot.has_pic) {
-        dav1d_picture_unref(&slot.pic);
+        ns2_pic_release(&slot.pic, &slot.cv_pic, &slot.has_pic);
     }
     /* A picture reached the game: the hold lasts through the clip (0.5 s grace in runtime_cutscene_fps), and its end of
        stream stops it at once. */
@@ -1250,9 +1608,8 @@ static Result ns2_vd_acquire(void *self, void **out) {
         if (cand && !cand->busy) { more_free = 1; break; }
     }
     if ((!has_more_out || !more_free) && d->out_bound) ns2_clear_event(d->out_event);
-    int wake_in = d->q_count < 8;
+    if (d->q_count < 8 && d->in_bound) hle_signal_system_event(d->in_event);
     pthread_mutex_unlock(&d->mu);
-    if (wake_in && d->in_bound) hle_signal_system_event(d->in_event);
     static int logged; if (logged++ < 8) fprintf(stderr, "[ns2] VideoDecoder %p acquire #%d eos=%d\n", self, k, fd ? fd->eos : 0);
     *out = f;
     return RES_OK;
@@ -1279,22 +1636,22 @@ static Result ns2_vd_release(void *self, void *frame) {
         pthread_mutex_lock(&d->mu);
         if (fd) {
 #ifdef HAVE_DAV1D
-            if (fd->has_pic) { dav1d_picture_unref(&fd->pic); fd->has_pic = 0; }
+            ns2_pic_release(&fd->pic, &fd->cv_pic, &fd->has_pic);
 #endif
             fd->busy = 0;
         }
 #ifdef HAVE_DAV1D
-        int wake_out = d->q_count > 0;
+        int wake_out = d->q_count > 0 && !movie_wake_pending(d);
         int wake_in = d->q_count < 8;
 #else
         int wake_out = 0, wake_in = 1;
 #endif
-        pthread_mutex_unlock(&d->mu);
         if (wake_out && d->out_bound) hle_signal_system_event(d->out_event);
+        pthread_mutex_unlock(&d->mu);
         if (wake_in && d->in_bound && d->started) hle_signal_system_event(d->in_event);
     } else if (fd) {
 #ifdef HAVE_DAV1D
-        if (fd->has_pic) { dav1d_picture_unref(&fd->pic); fd->has_pic = 0; }
+        ns2_pic_release(&fd->pic, &fd->cv_pic, &fd->has_pic);
 #endif
         fd->busy = 0;
     }
@@ -1356,28 +1713,6 @@ void *runtime_ns2_override(const char *name) {
         {"_ZN2nn3hid9StartJcmsERKNS0_10JcmsHandleE", jcms_start_stop},
         {"_ZN2nn3hid8StopJcmsERKNS0_10JcmsHandleE", jcms_start_stop},
         {"_ZN2nn3hid13GetJcmsStatesEPNS0_9JcmsStateEiRKNS0_10JcmsHandleE", jcms_states},
-        {"_ZN2nn10streamplay21GetRequiredMemorySizeENS0_14StreamPlayTypeENS0_13StreamingModeEi", stpl_mem_size},
-        {"_ZN2nn10streamplay10InitializeENS0_14StreamPlayTypeENS0_13StreamingModeEPvm", stpl_init},
-        {"_ZN2nn10streamplay8FinalizeEv", stpl_fini},
-        {"_ZN2nn10streamplay30GetConnectionStateChangedEventEv", stpl_conn_event},
-        {"_ZN2nn10streamplay18GetConnectionStateEPNS0_15ConnectionStateE", stpl_conn_state},
-        {"_ZN2nn10streamplay29SetSupportedGuestNpadStyleSetENS_4util10BitFlagSetILi32ENS_3hid12NpadStyleTagEEE", stpl_set_styles},
-        {"_ZN2nn10streamplay29GetSupportedGuestNpadStyleSetEv", stpl_get_styles},
-        {"_ZN2nn10streamplay23SetGuestNpadJoyHoldTypeENS_3hid15NpadJoyHoldTypeE", stpl_set_hold},
-        {"_ZN2nn10streamplay23GetGuestNpadJoyHoldTypeEv", stpl_get_hold},
-        {"_ZN2nn10streamplay25SetSupportedHidFeatureSetENS_4util10BitFlagSetILi32ENS0_13HidFeatureTagEEE", stpl_hid_features},
-        {"_ZN2nn10streamplay19GetGuestPadStyleSetERKNS0_10GuestPadIdE", stpl_pad_style},
-        {"_ZN2nn10streamplay17GetGuestPadStatesEPNS0_13GuestPadStateINS_3hid16NpadFullKeyStateEEEiRKNS0_10GuestPadIdE", stpl_none3},
-        {"_ZN2nn10streamplay17GetGuestPadStatesEPNS0_13GuestPadStateINS_3hid17NpadHandheldStateEEEiRKNS0_10GuestPadIdE", stpl_none3},
-        {"_ZN2nn10streamplay17GetGuestPadStatesEPNS0_13GuestPadStateINS_3hid16NpadJoyDualStateEEEiRKNS0_10GuestPadIdE", stpl_none3},
-        {"_ZN2nn10streamplay17GetGuestPadStatesEPNS0_13GuestPadStateINS_3hid17NpadJoyRightStateEEEiRKNS0_10GuestPadIdE", stpl_none3},
-        {"_ZN2nn10streamplay17GetGuestPadStatesEPNS0_13GuestPadStateINS_3hid16NpadJoyLeftStateEEEiRKNS0_10GuestPadIdE", stpl_none3},
-        {"_ZN2nn10streamplay28GetGuestSixAxisSensorHandlesEPNS0_24GuestSixAxisSensorHandleEiRKNS0_10GuestPadIdENS_4util10BitFlagSetILi32ENS_3hid12NpadStyleTagEEE", stpl_none4},
-        {"_ZN2nn10streamplay27GetGuestSixAxisSensorStatesEPNS0_23GuestSixAxisSensorStateEiRKNS0_24GuestSixAxisSensorHandleE", stpl_none3},
-        {"_ZN2nn10streamplay30GetGuestVibrationDeviceHandlesEPNS0_26GuestVibrationDeviceHandleEiRKNS0_10GuestPadIdENS_4util10BitFlagSetILi32ENS_3hid12NpadStyleTagEEE", stpl_none4},
-        {"_ZN2nn10streamplay27GetGuestVibrationDeviceInfoEPNS_3hid19VibrationDeviceInfoERKNS0_26GuestVibrationDeviceHandleE", stpl_vib_info},
-        {"_ZN2nn10streamplay18GetGuestJcmsHandleERKNS0_10GuestPadIdERKNS_3hid8JcmsTypeE", stpl_jcms_handle},
-        {"_ZN2nn10streamplay18GetGuestJcmsStatesEPNS0_14GuestJcmsStateEiRKNS0_15GuestJcmsHandleE", stpl_none3},
         {"_ZN2nn2oe23GetCurrentGraphicsScaleEv", oe_graphics_scale},
         {"_ZN2nn2oe42SetGraphicsScaleChangedNotificationEnabledEb", oe_graphics_scale_notify},
         {"_ZN2nv9InitCheckEv", nv_init_check},
@@ -1388,12 +1723,6 @@ void *runtime_ns2_override(const char *name) {
         {"_ZN2nn2vi8FinalizeEv", no_op}, {"_ZN2nn2vi12CloseDisplayEPNS0_7DisplayE", no_op}, {"_ZN2nn2vi12DestroyLayerEPNS0_5LayerE", no_op},
         {"_ZN2nn5album10InitializeEv", ok_result}, {"_ZN2nn5album8FinalizeEv", no_op}, {"_ZN2nn5album14SaveScreenshotEPKvmNS0_9ImageSizeENS0_17AlbumReportOptionE", album_fail},
         {"_ZN2nn3err20ShowApplicationErrorERKNS0_19ApplicationErrorArgE", app_error},
-        {"_ZN2nn10streamplay12CloseSessionEv", ok_result}, {"_ZN2nn10streamplay14StartStreamingEv", ok_result},
-        {"_ZN2nn10streamplay24CreateIndividualDisplaysEi", ok_result}, {"_ZN2nn10streamplay21GetNativeWindowHandleENS0_7GuestIdE", zero_word},
-        {"_ZN2nn10streamplay21WriteGuestAudioStreamENS0_7GuestIdEPKvi", ok_result},
-        {"_ZN2nn10streamplay13GetGuestNsaIdEPNS_7account23NetworkServiceAccountIdENS0_7GuestIdE", zero_out64},
-        {"_ZN2nn10streamplay16GetGuestNicknameEPNS_7account8NicknameENS0_7GuestIdE", stpl_nickname},
-        {"_ZN2nn10streamplay31OpenSessionWithMatchmakeSupportEPNS0_11SessionInfoERKNS0_15MatchmakeConfigE", stpl_open_session},
         {"_ZN2nn3hid16InitializeNmouseEPvmii", ok_result}, {"_ZN2nn3hid14FinalizeNmouseEv", no_op},
         {"_ZN2nn3hid16GetNmouseHandlesEPNS0_12NmouseHandleEij", zero_word},
         {"_ZN2nn3hid21GetMergedNmouseHandleEPNS0_12NmouseHandleE", zero_out64},
@@ -1436,6 +1765,7 @@ void *runtime_ns2_override(const char *name) {
         {"_ZN5movie10VideoFrame19GetEndOfStreamStateEPb", ns2_vf_get_eos},
         {"_ZN5movie10VideoFrame20GetNativeImageHandleEPN2nn2gs17NativeImageHandleE", ns2_vf_native},
         {"_Z24nvnNativeImageInitializeP14NVNnativeImagePK21NVNnativeImageBuilder", ns2_movie_image_init},
+        {"_Z22nvnNativeImageFinalizeP14NVNnativeImage", ns2_movie_image_fini},
         {"_Z35nvnTextureInitializeFromNativeImageP10NVNtextureP14NVNnativeImage", ns2_movie_tex_init},
         {"_ZN5movie12VideoDecoderC1Ev", ns2_vd_ctor},
         {"_ZN5movie12VideoDecoderD1Ev", ns2_vd_dtor},
