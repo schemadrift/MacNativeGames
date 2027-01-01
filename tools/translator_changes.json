@@ -109,7 +109,7 @@
    ]
   },
   "games/oot/prebuilt/macos-arm64/totk_xlate": {
-   "code_sha256": "fc53f9da008eb9ea116a6350a6c9467e148c3dc288bbc698a1903c4ed0260fa0",
+   "code_sha256": "463b1d64b81f78d9621808178ced41d1094625d54dc17ae97e641b7fa97a42fa",
    "history": [
     {
      "code_sha256": "fc53f9da008eb9ea116a6350a6c9467e148c3dc288bbc698a1903c4ed0260fa0",
@@ -134,6 +134,14 @@
      "why": "撤回 v29（02989095 的翻译器：mesh object 函数 main0_o 和内联 spvMulExtended），换回 2026-11-15 的那份代码，翻译链回到 oot-native-v28-mesh-primitive-blocks。用户 2026-11-19 决定撤回：改翻译器前没有问过用户必要性（“我说了 更新 翻译器 要 询问我必要性 加了测试 为什么 没有问我？”）。",
      "necessary": "v29 让每个玩家下次更新都重翻全部 42,911 个着色器（这台 M4 上 83 分钟），换来的是少数无 task mesh 着色器超过 1024 个工作组的修复（有不改翻译器的宿主拆分做法）和一项没测出可见帧率差别的性能改动。换回原来的代码、原来的链名，翻译上下文回到原来那一份（prepare_ns2_seed.translation_context：链、深度模式、翻译器代码），没拿到 v29 的玩家不重翻。",
      "evidence": "代码哈希与 2026-11-15 基线相同（tests/test_translator_changes.py）；v29 的 App、翻译缓存、种子和库存在 MacNativeGames-artifacts/keep/oot-chains/v29，v28 的在 keep/oot-chains/v28。上面 v29 条目里的 tests/test_oot_mesh_blocks.py、tests/t_mesh_blocks.m、tests/test_oot_mul_extended.py 随撤回删掉（它们测的是 v29 翻译器），原样在提交 d47c358b / f361b840 里，将来重新做翻译器改动时一起拿回来。"
+    },
+    {
+     "code_sha256": "463b1d64b81f78d9621808178ced41d1094625d54dc17ae97e641b7fa97a42fa",
+     "date": "2026-12-25",
+     "commit": "claude/oot-voteu (PR #2640, patch 0034)",
+     "why": "VOTEU（操作码 0x886）的投票结果应写进统一谓词 UP，翻译器把它写进了同号的普通谓词 P：P 原来的值丢了，UP 也没拿到结果。时之笛眼睛着色器 f14f0f8863871723 丢的正是“这一点在不在水下”，眼白因此发青、发绿或发紫（PR #2640 作者的定位）。用户 2026-12-25 同意做在单独的分支上，等下一个 Launcher 一起问。",
+     "necessary": "必要：错在指令的翻译，谓词的值在翻译出的 MSL 里已经丢了，运行时没有数据可以补。代价：换翻译器原本要玩家重翻全部 42,959 个变体；games/oot/scripts/translation_carry.py 让不含这条指令的变体沿用旧翻译，只重翻 758 个。",
+     "evidence": "games/oot/tests/ampere_voteu_uniform_predicate.py：旧翻译器失败，新翻译器通过。keep/tools/xlate-rebuild/replay_ns2.py 用两份翻译器各回放全部 42,959 个请求（失败 0）：393 个变体不同，全部含 0x886；不含却不同的 0 个。原始数据 scratch/runs/2026-12/pr-2640-xlate。oot_write_proof.dylib 的源码没有变，保留原来那份。"
     }
    ]
   },
@@ -284,7 +292,7 @@
    ]
   },
   "games/botw2/prebuilt/macos-arm64/totk_xlate": {
-   "code_sha256": "366d77186f14cfd1ac6cbefc2d539c961e156fe2ea618f560431eeeac9cfacea",
+   "code_sha256": "9536c5dc16573b58b7d1674612a237970cbd9c0453ba2daa3cb32b327aa39cd9",
    "history": [
     {
      "code_sha256": "366d77186f14cfd1ac6cbefc2d539c961e156fe2ea618f560431eeeac9cfacea",
@@ -293,11 +301,19 @@
      "why": "旷野之息 NS2 版（bw2，build_app.py NS2 own_translator）是新游戏，有自己的一份翻译器：games/totk2 那份的全部补丁，加两个：0020 编译器的保护带剔除指令 0x80d（没有文档，按“不提前退出”处理，其余形式报错）；0021 影片放大网络用到的 64 位整数换算、乘加的进位（取自 games/fefw 的 0017）和更多的延迟写寄存器；TensorMsl.cs 在线程组内存超过 Metal 的 32,768 字节时把矩阵乘的草稿区减半、分两步放。",
      "necessary": "必要：新游戏要有翻译器才能出画面，这是它的第一份，没有玩家的着色器因此重翻。0020：8,939 个顶点着色器里 2,447 个有 0x80d，没有它就翻译不了，缺掉整个模型；0021：影片放大网络的 5 个计算着色器翻译不了。别的游戏没有这些指令，单独一份使它们不受影响（用户 2026-12-11：“翻译器 能不能 每个游戏独立”）。",
      "evidence": "21,203 个着色器全部译出、0 个失败（加之前缺 2,452 个）；加 0021 前后逐字节比较：21,191 个相同，7 个因进位改变，5 个新译出；tests/test_translator_recipes.py 在 GPU 上核对两个补丁的结果；150 秒实测进到复苏神庙；影片放大网络 074a9ff96bf17253 的线程组内存 33,536 → 28,928 字节（原来建不成管线），新旧布局在 GPU 上 4,194,304 个半精度值全部相同（tests/test_xlate_hmma_matrix.py）。"
+    },
+    {
+     "code_sha256": "9536c5dc16573b58b7d1674612a237970cbd9c0453ba2daa3cb32b327aa39cd9",
+     "date": "2027-01-01",
+     "commit": "(this commit)",
+     "why": "旷野之息 NS2 的影片放大网络和王国之泪 NS2 是同一批着色器，有同样的毛病（#2573）：矩阵乘的各部分经线程组共享内存传递，读之前没等别的线程写完（M1 / M2 上过场是一行行坏像素），GPU 也慢。加上 games/totk2 已有的两个补丁 0024（读矩阵前等同组的写）和 0025（矩阵留在寄存器里，按 Metal SIMD 矩阵的通道顺序）。",
+     "necessary": "必要：都在翻译器写出的代码里，运行时只能靠改写这些着色器的 Metal 文本来绕。只换这个游戏自己的翻译器，别的游戏不变。它的玩家要把 21,482 个着色器重翻一次（M6 上翻译本身约 1 分钟，之后只有 40 个 Metal 库要重编）。",
+     "evidence": "同一套 21,482 个请求，新旧两份各译出 85,928 个文件，0 个失败，85,848 个逐字节相同；不同的 80 个文件是 40 个计算着色器的 .spv 和 .metal，正好是全部带 HMMA（0x23c）的，反射文件 0 个不同。40 个在 M6 上都建成管线，线程组内存最大 24,320 字节。tests/test_xlate_matrix_registers.py、test_xlate_ldsm_barriers.py 现在也核对这份翻译器，在 GPU 上全过。没有在这个游戏里看过场，也没有在 M1 / M2 上看过。重编和回放：scratch/runs/2026-12/bw2-xlate。"
     }
    ]
   },
   "games/totk2/prebuilt/macos-arm64/totk_xlate": {
-   "code_sha256": "4a5fcdd351f44fc8aa2ad9891bb53be587dae9595525dec870d7784a4a407a2f",
+   "code_sha256": "d963acdfc5741aa105c9f19b58ca0b28fee5cfc477ee74f1ed476339507bf662",
    "history": [
     {
      "code_sha256": "678bebaabb27b24098431d77e8dbc6d5f7f9c245bdd97445ed816aaa7fd15ea1",
@@ -322,6 +338,22 @@
      "why": "Switch 2 游戏的电影（王国之泪 NS2 版的血月过场等，#2560）只有 15.5 fps：GPU 每帧 63.6 ms，全在电影的 15 次计算派发里，两处都是翻译器生成的代码：① 写全局内存时的页记录每次写做 8 段 relaxed CAS(0→页)，同一 simdgroup 的线程反复对同一个字比较交换，而运行时从不读这份记录（nvn_mtl.m GML_CONTROL_WORD：“The host never consumes the per-page GPU log”，启用字默认写 0），这两款的翻译器却不看启用字（时之笛的翻译器有 0022 看它）；不记约省 24 ms；② HMMA.16816 按线程经线程组内存模拟（dmsh_hmma16816_f16），电影放大网络（241 次调用）每帧 20.5 ms。补丁 0019（照时之笛 0022）：先读启用字（第 1025 个字），是 0 就跳过页记录，游戏自己的写照常执行；TensorMsl.cs：HMMA 函数体换成 simdgroup_matrix（half 输入、float 累加、最后舍成 half，和原来逐位相同）。",
      "necessary": "必要：慢的代码是翻译器自己生成的，不改翻译器就只能在运行时改写 MSL（6db4ec54 先这样做，用户 2026-12-15 要“根修”，运行时补丁已删）。只改 tk2 和大金刚自己的翻译器，王国之泪、旷野之息、Pokopia 共用的那份和 iOS 库一个字节不变、玩家不用重翻；这两款的着色器要重翻一次（tk2 28,249 个在 M4 上约 4 分钟），输出变了的只有用到 HMMA 和全局写的着色器，其余 Metal 库按源码复用。用户同日点名要求（“根修”）。",
      "evidence": "运行时补丁实测（同一存档、同一采样 TOTK_PASS_GPU）：过场 GPU p50 63.6 → 21.7 ms，15.5 → 约 51 fps（scratch/runs/2026-12/tk2-movie-gpu gpu2、fix1）；分项 gpu7（不记页记录）39.3 ms、gpu6（先读）43.1 ms、gpu9 逐派发；离线放大网络 20.3 → 3.6 ms；tests/test_xlate_hmma_matrix.py：GPU 上 4,194,304 个半精度结果逐位相同；issues_lessons.md 2026-12-15 #2560。"
+    },
+    {
+     "code_sha256": "c1c11cb8e4a7e9e7225695d32d23a157f0fbe93a55c46f15f3baf432199d0446",
+     "date": "2026-12-22",
+     "commit": "(this commit)",
+     "why": "The movie upscaler of Tears of the Kingdom NS2 (#2573) exchanges rows of numbers through shared memory inside one warp: STS, then LDSM, which reads words the other lanes stored, then STS over the same words. An NVIDIA warp does these accesses in order; Metal orders the threadgroup memory accesses of different threads only at a barrier, and the translated code had none there. On an M1 or M2 the reads get words from before their store or from after the next one, and the pre-rendered cutscenes are rows of broken pixels. Patch 0024 puts a barrier before the reads of an LDSM where a store can reach them and after the reads where a store can follow, loop back edges included: the thread group's barrier where every thread arrives (a group of one warp, a block with the game's own BAR, the straight start of the main function), elsewhere the SIMD-group's.",
+     "necessary": "The order is missing in the code the translator writes, and nothing short of rewriting the Metal text at run time could add it. Only this game's own translator changes; the other games' translators and their players' shaders stay as they are. Its players translate the 28,304 shaders once more (about 3 minutes on an M1 Pro); the Metal libraries whose text is the same are kept.",
+     "evidence": "All 28,304 seed shaders translated by a build without 0024 and by this one: 30 compute shaders differ, each only by added threadgroup_barrier lines, and every reflection file is the same. A separate walk over the Metal text's control flow finds a store and a read of an LDSM with no barrier between them in exactly those 30 before, and in none after. On an M1 Pro the 12 network dispatches of one captured Blood Moon frame, run again 10 times each: with both barriers every run gives the game's own bytes; without barriers all 12 change from run to run, without the one before the reads 10, without the one after them 9, with SIMD-group barriers in place of both 11. In the game the Blood Moon cutscene is clean in three runs, with the same median GPU time as without the barriers (71 ms a frame), and shows the broken rows again without the barrier before the reads. One more shader (074a9ff96bf17253) differs from the shipped seed because this build has the smaller scratch layout of TensorMsl.cs (Breath of the Wild NS2's entry of 2026-12-16). tests/test_xlate_ldsm_barriers.py."
+    },
+    {
+     "code_sha256": "d963acdfc5741aa105c9f19b58ca0b28fee5cfc477ee74f1ed476339507bf662",
+     "date": "2026-12-22",
+     "commit": "(this commit)",
+     "why": "The movie upscaler of Tears of the Kingdom NS2 (#2573) takes 71 ms of GPU time a frame on an M1 Pro, and its movies run at 30 frames a second: more than half of the frames of the Blood Moon cutscene are dropped. The translated code sends the parts of every matrix product through shared memory, turns every B matrix with lane shuffles, searches the table of guest memory again for every word it loads, and keeps more B words over its loops than a Metal thread has registers for. In a compute shader with an HMMA whose lanes only the thread, group and lane numbers tell apart, patch 0025 and TensorMsl.cs now keep the parts in registers, in the lane order of Metal's SIMD-group matrices; take B by rows, as LDSM and MOVM read it; search the table only for an address outside the entry found last; and keep the B words made before a loop in private memory when it reads more than 64 of them. They also put a thread group barrier between a plain store and a plain load of shared memory, in the blocks that every thread runs once and in those that have one already: without it the last shader of the upscaler gave other results from run to run.",
+     "necessary": "All of it is in the code the translator writes; the runtime could only take it out by rewriting the Metal text of these shaders. Only this game's own translator changes; the other games' translators and their players' shaders stay as they are. Its players translate the 28,304 shaders once more (about 3 minutes on an M1 Pro), once for this change and the one before it when a release brings both; the Metal libraries whose text is the same are kept.",
+     "evidence": "All 28,304 seed shaders translated by the translator before and by this one: 36 compute shaders differ, exactly those with an HMMA, and every reflection file is the same. On an M1 Pro one captured Blood Moon frame, run again 5 times: the 12 network dispatches and the scaler take 21.3 ms of GPU time in place of 72.6, and each leaves the same bytes. The scaler's are compared with its former text with a thread group barrier at both places, which gives the same bytes in every run; as it was, 2.4 to 3.4 million of its 14.7 million halves changed from run to run. In the game the Blood Moon cutscene takes 23 ms of GPU time a frame in place of 71 (ten runs, the last five with this very build), and without screenshots at most 2 of its 520 movie frames are dropped (with five, each a stall: 55 to 70 in place of 307 to 309). The other 26 shaders with an HMMA do not run in that frame: 284 random small programs with 11,634 HMMAs leave the words that a model of the instructions expects, and a walk over the Metal text's control flow finds no unordered store and load of shared memory in any of the 36 (in 9 before). tests/test_xlate_matrix_registers.py. The program here was built again from these sources on another Mac (.NET 10.0.401): the author's build of the same recipe, code 11cf728f, gives the same bytes in all 113,216 files of the 28,304 shaders."
     }
    ]
   },
