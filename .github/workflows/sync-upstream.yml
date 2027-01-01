@@ -103,10 +103,16 @@ jobs:
           merge_ref() {
             local ref="$1"
             local message="$2"
+            local -a merge_args=(--no-edit -m "${message}")
             # Merge, including a fast-forward when that is possible. Never --ff-only:
             # once this workflow (or any other fork-only commit) is on the default
             # branch, histories diverge and a fast-forward-only update is rejected.
-            if git merge --no-edit -m "${message}" "${ref}"; then
+            # A rewritten upstream can also drop the old merge-base; allow that
+            # merge so identical-tree recovery can record the new history.
+            if ! git merge-base HEAD "${ref}" >/dev/null 2>&1; then
+              merge_args+=(--allow-unrelated-histories)
+            fi
+            if git merge "${merge_args[@]}" "${ref}"; then
               return 0
             fi
             return 1
