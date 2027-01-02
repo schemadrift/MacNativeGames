@@ -40,7 +40,23 @@ HEADER_COMMENT = (
 )
 
 
-SITE_HEADERS = ('bw2_patches.h', 'bw2_canvas.h', 'botw_mouse_camera.h')
+SITE_HEADERS = ('bw2_patches.h', 'bw2_canvas.h', 'botw_mouse_camera.h', 'botw_picked.h', 'bw2_font_capture.h')
+
+
+def derive_bw2_data_sites():
+    """Extract {offset: original_word} from Bw2DataWord tables (.rodata/.data) in SITE_HEADERS."""
+    found = {}
+    for name in SITE_HEADERS:
+        text = (RUNTIME / name).read_text()
+        for match in re.finditer(r'Bw2DataWord\s+\w+\[\]\s*=\s*\{(.*?)\};', text, re.S):
+            body = re.sub(r'/\*.*?\*/', '', match.group(1), flags=re.S)
+            body = re.sub(r'//.*', '', body)
+            for entry in re.findall(r'\{([^{}]+)\}', body):
+                parts = [part.strip() for part in entry.split(',')]
+                offset = int(parts[0].rstrip('uU'), 0)
+                original = int(parts[1].rstrip('uU'), 0)
+                found[offset] = original
+    return found
 
 
 def derive_bw2_sites():
@@ -128,16 +144,21 @@ enum {
 };
 
 typedef struct { uint32_t off, word; } SiteWord;
-static SiteWord sites[512];
-static unsigned nsites;
+static SiteWord sites[512], data_sites[256];
+static unsigned nsites, ndata;
 
 static void reset_image(uint8_t *image) {
     for (unsigned i = 0; i < nsites; i++) memcpy(image + sites[i].off, &sites[i].word, 4);
-    memset(image + FILE_SIZE, 0, DATA_PAGE - FILE_SIZE);
+    for (unsigned i = 0; i < ndata; i++) memcpy(image + data_sites[i].off, &data_sites[i].word, 4);
+    memset(image + FILE_SIZE, 0, SIZE - FILE_SIZE);
 }
 
 int main(void) {
-    while (nsites < 512 && scanf("%x %x", &sites[nsites].off, &sites[nsites].word) == 2) nsites++;
+    char kind; uint32_t off, word;
+    while (scanf(" %c %x %x", &kind, &off, &word) == 3) {
+        if (kind == 'T' && nsites < 512) sites[nsites++] = (SiteWord){off, word};
+        else if (kind == 'D' && ndata < 256) data_sites[ndata++] = (SiteWord){off, word};
+    }
     uint8_t *image = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (image == MAP_FAILED) { perror("mmap"); return 4; }
     uint32_t *initial = calloc(TEXT_END / 4, sizeof(uint32_t));
@@ -207,7 +228,8 @@ class Bw2RuntimeSitesTable(unittest.TestCase):
         for offset in (0x1220, 0x52074, 0x252548, 0x8c9f68, 0x9eacc8, 0xb69760,
                        0xdb6df0, 0xdb6e20, 0xf36900, 0xf38f4c, 0xf3da48, 0xf59070,
                        0x1125f68, 0x13cc988, 0x1400fa8, 0x16606d0,
-                       0xf26600, 0xdb6de8, 0xfbfb6c, 0x1450f24, 0xfc3124, 0xfc4160, 0x1421464, 0x13cc998, 0x9ff660, 0x88a350):
+                       0xf26600, 0xdb6de8, 0xfbfb6c, 0x1450f24, 0xfc3124, 0xfc4160, 0x1421464, 0x13cc998, 0x9ff660, 0x88a350,
+                       0x7c03c0, 0xf3c7a4, 0x13ce22c, 0x13cfa50):
             self.assertTrue(patch_sites.overlaps([(offset, 4)], reserved), hex(offset))
 
     @unittest.skipUnless(sys.platform == 'darwin', 'compiles game_patches_ns2.c on macOS')
@@ -218,7 +240,9 @@ class Bw2RuntimeSitesTable(unittest.TestCase):
         if not compiler:
             self.skipTest('A C compiler is required for the bw2 site probe')
         derived = derive_bw2_sites()
-        stdin = ''.join(f'{off:x} {word:x}\n' for off, word in sorted(derived.items()))
+        data_sites = derive_bw2_data_sites()
+        stdin = (''.join(f'T {off:x} {word:x}\n' for off, word in sorted(derived.items())) +
+                 ''.join(f'D {off:x} {word:x}\n' for off, word in sorted(data_sites.items())))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src, exe = root / 'probe.c', root / 'probe'

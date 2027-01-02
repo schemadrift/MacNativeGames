@@ -453,11 +453,7 @@ static void persistence_probe(const char *action) {
         settings_restore_ready(); assert(settingsPendingAuto);   /* not yet: no aspect patch */
         settings_test_output_init(); settings_test_aspect_init(16.0 / 9); assert(!runtime_aspect_auto());
         settings_restore_ready(); assert(!settingsPendingAuto);
-#ifdef GAME_BOTW
-        assert(!runtime_aspect_auto());   /* no Auto there: the word is dropped */
-#else
         assert(runtime_aspect_auto() && runtime_aspect_now() == 0);
-#endif
         return;
     }
     assert(!settingsPendingAuto);
@@ -616,7 +612,7 @@ static void hdr_start(const char *env, const char *file) {
 static void hdr_probe(void) {
     assert(getenv("SETTINGS_TEST_DIR"));
     unsetenv("TOTK_HDR_CONTROL"); unsetenv("TOTK_MFX");
-#if !defined(TOTK_GAME_V143) && !defined(GAME_BOTW190)
+#if !defined(TOTK_GAME_V143) && !defined(GAME_BOTW190) && !defined(GAME_BOTW2)
     /* 1.2.1 and Breath of the Wild 1.6.0 have no HDR: no row, and auto changes nothing */
     hdr_start("auto", "auto"); front_hdr_auto(16, "probe XDR");
     assert(!totk_hdr_available() && front_hdr_choice() == HDR_CHOICE_OFF && !front_hdr_enabled());
@@ -1724,6 +1720,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
 #endif
 #ifdef GAME_TOTK2
         const NSUInteger inputBase=16;   /* includes the Edition's button-prompt row */
+#elif defined(TOTK_GAME_V143)
+        const NSUInteger inputBase=17;   /* includes button prompts and Link's moves rumble */
 #else
         const NSUInteger inputBase=15;
 #endif
@@ -2082,22 +2080,22 @@ int main(int argc, const char **argv) { @autoreleasepool {
     settings_test_aspect_init(1.6);
     key_event(53, YES); key_event(53, NO); assert(!settingsOpen && settingsPanel.hidden);   /* Esc closes it */
     press(18); assert(settingsOpen);
-    /* 16:9, 16:10, 21:9, 32:9 (no fitting the window any more); the window takes each shape at once. Tears of the Kingdom
-       has Auto first: the screen's shape in full screen, 16:9 in a window (aspect_patch.h); Breath of the Wild has none. */
+    /* 16:9, 16:10, 21:9, 32:9 (no fitting the window any more); the window takes each shape at once. Auto first:
+       the screen's shape in full screen, 16:9 in a window (aspect_patch.h / botw_aspect.h). */
     int hasAuto = runtime_aspect_auto_available();
-#ifdef GAME_BOTW
-    assert(!hasAuto);
-#else
     assert(hasAuto && [[menu(@"Aspect ratio") itemTitleAtIndex:0] isEqualToString:@"Auto"]);
-#endif
     assert(menu(@"Aspect ratio").enabled && menu(@"Aspect ratio").numberOfItems == 4 + hasAuto && [menu(@"Aspect ratio") indexOfItemWithTitle:@"Fit to window"] < 0);
     if (hasAuto) {
         pick(@"Aspect ratio", @"Auto"); assert(runtime_aspect_auto() && runtime_aspect_now() == 0);   /* a window: 16:9 */
         shows(@"Aspect ratio", @"Auto");
-        runtime_aspect_fullscreen(1); assert(fabsf(runtime_aspect_now() - 1.6f) < 0.001f && fabsf(runtime_aspect_ratio() - 1.6f) < 0.001f);   /* the screen's 16:10 */
-        runtime_aspect_view(16.0 * 1080 / 9, 1080); assert(runtime_aspect_now() == 0);   /* a 16:9 screen: the game's own */
-        runtime_aspect_view(1.6 * 1080, 1080); assert(fabsf(runtime_aspect_now() - 1.6f) < 0.001f);
-        runtime_aspect_fullscreen(0); assert(runtime_aspect_now() == 0 && runtime_aspect_auto());
+        runtime_aspect_fullscreen(1); settings_test_aspect_frame();
+        assert(fabsf(runtime_aspect_now() - 1.6f) < 0.001f && fabsf(runtime_aspect_ratio() - 1.6f) < 0.001f);   /* the screen's 16:10 */
+        runtime_aspect_view(16.0 * 1080 / 9, 1080); settings_test_aspect_frame();
+        assert(runtime_aspect_now() == 0);   /* a 16:9 screen: the game's own */
+        runtime_aspect_view(1.6 * 1080, 1080); settings_test_aspect_frame();
+        assert(fabsf(runtime_aspect_now() - 1.6f) < 0.001f);
+        runtime_aspect_fullscreen(0); settings_test_aspect_frame();
+        assert(runtime_aspect_now() == 0 && runtime_aspect_auto());
         shows(@"Aspect ratio", @"Auto");
     }
     pick(@"Aspect ratio", @"16:10"); assert(fabsf(runtime_aspect_ratio() - 1.6f) < 0.001f && fabsf(runtime_aspect_now() - 1.6f) < 0.001f);

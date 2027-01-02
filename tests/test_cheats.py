@@ -77,8 +77,9 @@ class TheTwoZeldaGames(unittest.TestCase):
                 self.assertIn(flag, part)
         self.assertIn('SETTINGS_GAMEBANANA_GAME 6386', botw)              # the Switch game (5866 is Wii U)
         for other in ROOT.glob('games/*/runtime/settings_game.h'):
-            if other.parent.parent.name != 'totk':
+            if other.parent.parent.name not in ('totk', 'oot'):
                 self.assertNotIn('SETTINGS_HAS_CHEATS', game_text(other), other)
+        self.assertIn('#define SETTINGS_HAS_CHEATS 1', game_text(ROOT/'games/oot/runtime/settings_game.h'))
 
     def test_the_download_names_the_build(self):
         """One source per binary: the build id once, every other % doubled; Breath of the Wild's name the binary's version."""
@@ -772,6 +773,50 @@ class TheNintendoSwitch2EditionsCheats(unittest.TestCase):
             self.assertEqual(len(ends), len(expected), build)
             self.assertTrue(all(e > first_store for e in ends), f'{build}: ends must close after all stores')
 
+    def test_breath_of_the_wild_lists_its_four_own_cheats(self):
+        """Breath of the Wild 1.9.0's own set: equipment never wears out, then invincible including ice water, infinite
+        stamina and infinite arrows. Each new write is the site of the downloaded 1.9.0 file, behind its retail-word check,
+        and stays in main's code."""
+        text = self.text('botw190')
+        self.assertEqual(re.findall(r'^\[(.*)\]$', text, re.M), [
+            'MacNativeGames',
+            'MNG: Equipment Never Wears Out',
+            'MNG: Invincible (Including Ice Water)',
+            'MNG: Infinite Stamina',
+            'MNG: Infinite Arrows',
+        ])
+        want = {
+            'MNG: Invincible (Including Ice Water)': [
+                (0xcc7174, 0xb9000013, 0xd503201f),
+                (0xcc4e70, 0xb90002b9, 0xd503201f),
+                (0xcc4e50, 0x97fb411a, 0xd503201f),
+            ],
+            'MNG: Infinite Stamina': [(0xcc7430, 0xbd00a668, 0xd503201f)],
+            'MNG: Infinite Arrows': [(0xd939c0, 0x4b160128, 0x51000128)],
+        }
+        sections = {s.split(']', 1)[0]: s.split(']', 1)[1].split() for s in text.split('[')[1:]}
+        code_end = 0x15a01a0   # nn::swkbd::ShowKeyboard, still in 1.9.0 main's code (game_version.h)
+        for name, sites in want.items():
+            words = sections[name]
+            got = []
+            for i, w in enumerate(words):
+                if w != '04000000':
+                    continue
+                off, new, retail = int(words[i + 1], 16), int(words[i + 2], 16), int(words[i - 1], 16)
+                self.assertEqual(words[i - 3:i], ['14050000', words[i + 1], f'{retail:08X}'], name)
+                self.assertEqual(off % 4, 0, name)
+                self.assertLess(off + 4, code_end, f'{name}: write at {off:#x} outside main\'s code')
+                self.assertNotEqual(new & 0x7c000000, 0x14000000, f'{name}: branch into a cave')
+                got.append((off, retail, new))
+            self.assertEqual(got, sites, name)
+            self.assertNotIn('08000000', words, name)
+        header = (ROOT/'games/totk/runtime/cheats_mng.h').read_text()
+        zh_table = header[header.index('mng_cheat_names_zh[] = {'):]
+        botw190_zh_start = zh_table.index('defined(GAME_BOTW190)')
+        botw190_zh = zh_table[botw190_zh_start:zh_table.index('#else', botw190_zh_start)]
+        for chinese in ('武器、弓和盾的耐久不减', '生命不减（含冰水）', '无限耐力', '箭矢不减'):
+            self.assertIn(chinese, botw190_zh)
+
     def test_breath_of_the_wild_ns2_lists_its_four_own_cheats(self):
         """Breath of the Wild NS2 Edition's own set: equipment never wears out, then invincible including ice water,
         infinite stamina and infinite arrows. Each write is behind its retail-word check, stays in bw2 main's text,
@@ -783,6 +828,14 @@ class TheNintendoSwitch2EditionsCheats(unittest.TestCase):
             'MNG: Invincible (Including Ice Water)',
             'MNG: Infinite Stamina',
             'MNG: Infinite Arrows',
+            'MNG: Master Sword Never Loses Energy',
+            'MNG: Instant Champion Abilities',
+            'MNG: Items & Materials Never Decrease',
+            'MNG: Rupees Never Decrease',
+            'MNG: One-Hit Kill',
+            'MNG: Move Speed 1.5x',
+            'MNG: Moon Jump',
+            'MNG: Freeze Time of Day',
         ])
         want = {
             'MNG: Invincible (Including Ice Water)': [

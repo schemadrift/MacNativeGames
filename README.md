@@ -33,13 +33,13 @@ that runtime in [`games/oot`](games/oot/README.md).
 
 | Game | Version | Platform | Status |
 |---|---|---|---|
-| The Legend of Zelda: Ocarina of Time | update 131072 | Mac | Playable from the title into Kokiri Forest and the village on an M4, not played through; resolution, MetalFX upscaling, frame lock and frame interpolation in the settings panel; [`games/oot`](games/oot/README.md), [install](games/oot/docs/install.md) |
+| The Legend of Zelda: Ocarina of Time | update 131072 | Mac | Playable from the title into Kokiri Forest and the village on an M4, not played through; resolution, MetalFX upscaling, frame lock and frame interpolation; player-provided Atmosphère `.txt` cheats (`E0F3CCFAF50065AE.txt`) in the settings panel; [`games/oot`](games/oot/README.md), [install](games/oot/docs/install.md) |
 | Donkey Kong Bananza | update 458752 | Mac | Playable, early; not fully tested. Builds from a `.nup` or a dump folder, with its add-on content (Emerald Rush loads; not played through) |
 | Pokémon Pokopia | 2.0.1 | Mac | Early: plays its opening into the first area (scripted test, not fully played). |
 | Splatoon Raiders | update 65536 | Mac | Early: boots, loads the ship hub and enters the first island; the magenta scene is fixed. Native 2K/4K scene rendering (restart required; 2K default), temporal edge smoothing and the distant-object surface-feedback fix are verified in the first island; no full play-through. The app includes a shader seed and pipeline archive. New bindings translate on demand. Builds from a `.nup` or dump folder; [`games/splr`](games/splr/README.md) |
 | Fire Emblem: Fortune's Weave | 1.1.1 (update 131072) | Mac | Community port, early; builds from a `.nup` or dump folder via MNG Launcher or `build_app.py`; live 720p/1080p/2K/4K native & MetalFX modes; [`games/fefw`](games/fefw/README.md) |
 | The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition | 1.4.3 | Mac | Early: Switch 1 saves load into the world (ten saves compared with 1.4.3, scripted) and it was played briefly by hand, not played through; resolution (up to 4K, with MetalFX) and picture ratio as in 1.4.3. Builds from its `.nup` via MNG Launcher or `build_app.py`; [docs/ns2-port.md](docs/ns2-port.md) |
-| The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition | 1.9.0 | Mac | Early: the opening of a new game and Switch 1 saves run in the world at the game's right speed at the display's rate (scripted runs of a few minutes), not played through; resolution up to 4K, with MetalFX, and the picture ratios (16:10, 21:9, 32:9); the cheats, mods and VR of the Switch 1 game are not in yet. Builds from its `.nup` (with its add-on contents) via MNG Launcher or `build_app.py`; [docs/ns2-port.md](docs/ns2-port.md) |
+| The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition | 1.9.0 | Mac | Early: the opening of a new game and Switch 1 saves run in the world at the game's right speed at the display's rate (scripted runs of a few minutes), not played through; resolution presets (720p, 1080p, 2K, 4K, 4K + MetalFX to 5K, and native 5K) with MetalFX upscaling and frame interpolation, picture ratios (16:10, 21:9, 32:9), Effects page (FXAA / SMAA, RCAS sharpening, 3D LUT, 8-tap SSAO, FOV, 2048 shadows, grass/shadow switches), RomFS and code mods (`build_app.py --mod`, Launcher Mods page, Characters tab), direct mouse camera, controller tilt mode, DualSense R2 bow trigger, and 4 built-in cheats; VR and iOS are not in yet. Builds from its `.nup` (with its add-on contents) via MNG Launcher or `build_app.py`; [docs/ns2-port.md](docs/ns2-port.md) |
 | Cyberpunk 2077 | update 262144 | Mac | Early: builds from a `.nup` via `build_app.py` (not in the launcher catalog); Nomad prologue 3D garage playable at native 1080p / MetalFX on Apple silicon with offline shader corpus; [`games/cp77`](games/cp77/README.md) |
 
 Ocarina of Time, Donkey Kong Bananza, Pokopia and Splatoon Raiders package as a Mac app with `build_app.py`. Not yet: iPhone / iPad (a build path for Ocarina of Time is being tested), add-on content other than Bananza's.
@@ -132,7 +132,7 @@ repository.
 > [!TIP]
 > **Every shader in the shared list is ready before you play.** On a Mac the game does not stop to compile it, and on an iPhone or iPad nothing is missing from the picture. The more places players cover, the smoother the game gets for everyone.
 
-The [shared shader list](docs/shader-list.md) now holds **18,962 shader variants** (15,044 shaders) from the Mac, iPhone and iPad: only states a build does not make by itself, since every build makes each shader's default variant. Every build makes them from the player's own game files, so the list holds identifiers only, never game data. Helping takes no setup:
+The [shared shader list](docs/shader-list.md) now holds **18,969 shader variants** (15,047 shaders) from the Mac, iPhone and iPad: only states a build does not make by itself, since every build makes each shader's default variant. Every build makes them from the player's own game files, so the list holds identifiers only, never game data. Helping takes no setup:
 
 1. **Play.** Every build carries each shader of the game for its default bind state. When your game meets a shader in a state that variant does not serve, or builds a render pipeline the app's list lacks, it notes it in `shader-list-contribution.txt`; default variants are never noted.
 2. **Once the file holds 100 new rows (shaders and pipelines together), the game asks you one question before it starts**, the same on a Mac, iPhone and iPad. With "Contribute shaders" the game sends the rows over HTTPS to the shader inbox ([mac-native-games.com](https://mac-native-games.com)) on its own, shortly after it starts and then every half hour, and never interrupts your play. "Don't contribute" sends nothing. The switch in Settings changes your answer at any time.
@@ -150,6 +150,7 @@ It is **on by default**. To turn it off: on a Mac, **MNG Launcher › Settings�
 
 ## What's new
 
+- **2026-12-29: Ocarina of Time player-provided Atmosphère cheats (Mac).** `build_app.py --cheats <file-or-folder>` installs the `.txt` named for update 131072's cheat filename ID (`E0F3CCFAF50065AE`); enable entries from the in-game Cheats page. `.tnx` trainers are not supported ([games/oot](games/oot/README.md)).
 - **2026-12-12: the Nintendo Switch 2 Edition of Tears of the Kingdom gets the Switch 1 game's features (Mac).** The
   effects page (LOD, render distance, FOV, shadows, depth of field, effect switches, FXAA / SMAA, sharpening, ambient
   occlusion), button prompts for keyboard, Xbox, PlayStation and Switch, the DualSense bow trigger, the clarity page, the
@@ -287,13 +288,13 @@ Switch 2 游戏在《王国之泪》同一套运行时上运行：它们的 Ampe
 
 | 游戏 | 版本 | 平台 | 状态 |
 |---|---|---|---|
-| 塞尔达传说 时之笛 | 更新 131072 | Mac | 在 M4 上从标题玩进科奇里森林和村子，没有通关；设置面板里有分辨率、MetalFX 放大、锁帧和补帧；[`games/oot`](games/oot/README.md)，[安装](games/oot/docs/install.zh-CN.md) |
+| 塞尔达传说 时之笛 | 更新 131072 | Mac | 在 M4 上从标题玩进科奇里森林和村子，没有通关；设置面板里有分辨率、MetalFX 放大、锁帧、补帧和玩家提供的 Atmosphère `.txt` 金手指（`E0F3CCFAF50065AE.txt`）；[`games/oot`](games/oot/README.md)，[安装](games/oot/docs/install.zh-CN.md) |
 | 大金刚 Bananza | 更新 458752 | Mac | 初步可玩，早期，未完整测试。可以用 `.nup` 或导出目录打包，带追加内容（Emerald Rush 能加载，没有玩通） |
 | 宝可梦 Pokopia | 2.0.1 | Mac | 早期：能玩过开场进到第一个区域（脚本测试，没有完整玩过）。 |
 | 喷射战士 涂击队 | 更新 65536 | Mac | 早期：能进入首个岛屿；支持原生 2K / 4K 场景渲染（重启生效，默认 2K），已回归远处物体表面反馈与画面稳定性，未完整通关；[`games/splr`](games/splr/README.md) |
 | 火焰纹章：万缕千丝 | 1.1.1（更新 131072） | Mac | 社区移植，早期；可通过 MNG Launcher 或 `build_app.py` 从 `.nup` / 导出目录打包，支持 720p/1080p/2K/4K 原生与 MetalFX 热切换；[`games/fefw`](games/fefw/README.md) |
 | 塞尔达传说 王国之泪 Nintendo Switch 2 Edition | 1.4.3 | Mac | 早期：Switch 1 的存档能读进世界（十个存档和 1.4.3 做过脚本对比），手动玩过一小段，没有通关；分辨率（最高 4K，带 MetalFX）和画面比例和 1.4.3 一样。可通过 MNG Launcher 或 `build_app.py` 用它的 `.nup` 打包；[docs/ns2-port.md](docs/ns2-port.md) |
-| 塞尔达传说 旷野之息 Nintendo Switch 2 Edition | 1.9.0 | Mac | 早期：新游戏的开场和 Switch 1 的存档都能在世界里跑，游戏速度正确、帧率跟随显示器（几分钟的脚本测试），没有通关；分辨率最高 4K，带 MetalFX，画面比例可选 16:10、21:9、32:9；Switch 1 版的金手指、模组和 VR 还没有。可通过 MNG Launcher 或 `build_app.py` 用它的 `.nup`（含追加内容）打包；[docs/ns2-port.md](docs/ns2-port.md) |
+| 塞尔达传说 旷野之息 Nintendo Switch 2 Edition | 1.9.0 | Mac | 早期：新游戏的开场和 Switch 1 的存档都能在世界里跑，游戏速度正确、帧率跟随显示器（几分钟的脚本测试），没有通关；分辨率预设（720p、1080p、2K、4K、4K + MetalFX 到 5K 和原生 5K）支持 MetalFX 放大与补帧，画面比例可选 16:10、21:9、32:9，支持效果页（FXAA / SMAA、RCAS 锐化、3D LUT 滤镜、8 采样 SSAO、视野、2048 阴影、草地/阴影开关）、RomFS 与代码模组（`build_app.py --mod`、Launcher 模组页、角色替换页）、鼠标直控视角、体感倾斜模式、DualSense R2 拉弓扳机和 4 项自带金手指；VR 和 iOS 还没有。可通过 MNG Launcher 或 `build_app.py` 用它的 `.nup`（含追加内容）打包；[docs/ns2-port.md](docs/ns2-port.md) |
 | 赛博朋克 2077 | 更新 262144 | Mac | 早期：可通过 `build_app.py` 从 `.nup` 打包（暂未加入 Launcher 目录）；流浪者序章 3D 车库场景可在 Apple silicon 原生 1080p / MetalFX 下游玩并附带离线着色器语料；[`games/cp77`](games/cp77/README.md) |
 
 时之笛、大金刚 Bananza、Pokopia 和喷射战士 涂击队可以用 `build_app.py` 打包成 Mac App。还没有：iPhone / iPad（时之笛的打包路径在测试中）、大金刚以外的追加内容。
@@ -379,7 +380,7 @@ Switch 2 游戏在《王国之泪》同一套运行时上运行：它们的 Ampe
 > [!TIP]
 > **公共清单里的每个着色器，开玩之前就已经准备好。** Mac 上不用停下来现场编译，iPhone 和 iPad 上画面也不会缺东西。大家玩过的地方越多，所有人玩得越流畅。
 
-[公共着色器清单](docs/shader-list.md)现在有 **18,962 个着色器变体**（15,044 个着色器），来自 Mac、iPhone 和 iPad：只收打包自己做不出的状态，因为每次打包都会给每个着色器做好默认变体。每次打包都用玩家自己的游戏文件生成，所以清单里只有标识，不含任何游戏数据。参与不需要任何设置：
+[公共着色器清单](docs/shader-list.md)现在有 **18,969 个着色器变体**（15,047 个着色器），来自 Mac、iPhone 和 iPad：只收打包自己做不出的状态，因为每次打包都会给每个着色器做好默认变体。每次打包都用玩家自己的游戏文件生成，所以清单里只有标识，不含任何游戏数据。参与不需要任何设置：
 
 1. **照常玩。** 每次打包都会把游戏里每个着色器按默认绑定状态各备一份。游戏遇到默认那份用不了的状态，或者建了 App 清单里没有的渲染管线，才会记进 `shader-list-contribution.txt`；默认变体不记。
 2. **着色器和管线合计攒够 100 条后，游戏在启动前问你一个问题**，Mac、iPhone、iPad 都一样。选“贡献着色器”，游戏会自己通过 HTTPS 把这些条目发到着色器收件箱（[mac-native-games.com](https://mac-native-games.com)）：启动后不久发一次，之后每半小时一次，不打扰游玩。选“不贡献”就什么都不发。随时可以在“设置”里的开关改。
@@ -397,6 +398,7 @@ MNG Launcher 和每个游戏**每天最多上报一次**到 [mac-native-games.co
 
 ## 更新说明
 
+- **2026-12-29：时之笛（Mac）支持玩家提供的 Atmosphère `.txt` 金手指。** 用 `build_app.py --cheats <文件或文件夹>` 安装文件名与更新 131072 对应金手指文件 ID（`E0F3CCFAF50065AE`）匹配的 `.txt` 文件；在游戏内金手指页启用。`.tnx` 训练器不受支持；详见 [`games/oot/README.md`](games/oot/README.md)。
 - **2026-12-20 [超级马力欧派对 空前盛会 2.3.0](games/jamboree/README.md)** 使用共享运行时，支持在 Mac 上离线构建独立应用、着色器预热和游戏内设置，已实测小游戏至结算。
 - **2026-12-12：王国之泪 Nintendo Switch 2 Edition 有了 Switch 1 版的功能（Mac）。** 效果页（细节距离、视距、视野、阴影、
   景深、各项效果开关、FXAA / SMAA、锐化、环境光遮蔽）、键盘 / Xbox / PlayStation / Switch 按键图标、DualSense 拉弓扳机、

@@ -64,6 +64,8 @@ void runtime_front_text_test(const char *op, const char *text);   /* diagnostics
 int runtime_core_away(void);          /* runtime/threads.c: a guest thread gives its virtual core up around a long host wait */
 void runtime_core_back(int *away);
 void runtime_spin_wait(unsigned module, uint64_t head);   // threads.c: a pass of a gated spin wait (loader.c runtime_dispatch)
+int runtime_guest_freeze_begin(unsigned *ports, int max);   /* threads.c: seal guest-thread start + suspend active guest threads (lock memory_lock first) */
+void runtime_guest_freeze_end(const unsigned *ports, int nports);
 void runtime_save_probe(void);
 int runtime_fs_save_busy(void);   /* runtime/fs_host.c: the game is writing save data (window close waits) */
 /* This game's fs_host.c mounts an external launcher's DM_SAVE folder as the save (and DM_SAVE_device as the device
@@ -319,8 +321,8 @@ int runtime_moves_locked(void);
 int runtime_moves_choice(void);
 void runtime_moves_choose(int on);
 void runtime_rumble_set(unsigned side, float amp_low, float freq_low, float amp_high, float freq_high);   /* side 0 left, 1 right */
-/* Optional arrow repeat (MIT PR #1632, @baromas): NS2 1.4.3 only, off until explicitly chosen.
-   tk2_patches.h reserves 288 bytes for the installer's stub; other builds are inert. */
+/* Optional arrow repeat (MIT PR #1632, @baromas): TOTK 1.4.3 (NS1 and NS2) on Mac, off until explicitly chosen.
+   text_padding_v143.h and tk2_patches.h each reserve 288 bytes for the installer's stub; other builds are inert. */
 int runtime_front_game_input(void);   /* focused Mac window, with no settings/text capture */
 int runtime_auto_attach_available(void);
 int runtime_auto_attach_choice(void);

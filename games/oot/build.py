@@ -62,10 +62,12 @@ def sha(path):
 RUNTIME_SOURCE_SUFFIXES=frozenset(('.c','.h','.m','.mm','.S','.inc','.plist','.metal'))
 RUNTIME_SOURCE_SKIP=frozenset(('tests','ios','assets','prebuilt','docs','scripts','__pycache__'))   # top-level folders make never reads
 RUNTIME_STAMP='runtime-source.sha256'   # in the work folder's build/, beside the program
+RUNTIME_EXTERNAL_FILES=tuple(Path('../totk/runtime')/name for name in
+                             ('cheats.c','cheat_vm.c','cheat_vm.h','cheat_names_zh.h','cheats_mng.h'))
 
 def runtime_source_digest(root=None):
     """One digest of every file the runtime's make can read under root (sources, headers, Makefile), by path and content;
-    symbolic links followed (third_party, zeldaVR), each real folder once."""
+    symbolic links followed (third_party, zeldaVR), each real folder once; includes the shared Atmosphère cheat engine."""
     root=Path(root or GAME);h=hashlib.sha256();seen=set()
     for top,dirs,files in os.walk(root,followlinks=True):
         real=os.path.realpath(top)
@@ -76,6 +78,9 @@ def runtime_source_digest(root=None):
         for name in sorted(files):
             if name=='Makefile' or Path(name).suffix in RUNTIME_SOURCE_SUFFIXES:
                 h.update(f'{rel/name}\0{sha(Path(top)/name)}\n'.encode())
+    for rel in RUNTIME_EXTERNAL_FILES:
+        if (root/rel).is_file():   # make itself stops when one is missing
+            h.update(f'{rel.as_posix()}\0{sha(root/rel)}\n'.encode())
     return h.hexdigest()
 
 def prebuilt_runtime(work):
@@ -607,6 +612,10 @@ def check_translator(tree,mode):
         raise ValueError(f"the App's shader translator {service} ({(have or 'missing')[:12]}) is not the one its seed was "
                          f"translated with ({(want or 'not recorded')[:12]}, {manifest}): not packaged")
 
+def write_app_main_build_id(tree,app_data):
+    build_helpers().write_main_build_id(tree/'extracted/oot/exefs/main',
+                                        app_data/'extracted/oot/exefs/main.build-id')
+
 def package_app(work,tree,out,game_data_mode='app',game_data_folder=None,shared=None,mode=None):
     """Stage a sealed App containing its runtime data, then replace the closed App. mode: shader_mode, recorded in the
     App (MNGShaders) for its updates and MNG Launcher."""
@@ -660,6 +669,7 @@ def package_app(work,tree,out,game_data_mode='app',game_data_folder=None,shared=
     for rel in ('build/game-data/oot','build/shader-service','extracted/oot/exefs',
                 'extracted/firmware/shared-fonts'):
         shutil.copytree(tree/rel,data/rel,copy_function=clone_file)
+    write_app_main_build_id(tree,data)
     # Runtime libraries are addressed by the exact MSL source hash. Carry any
     # libraries prepared by the build so a new translation chain does not make
     # the player's first start compile those sources synchronously again.
@@ -867,10 +877,11 @@ def update_runtime(app,work=None,remake=False,shared=None,code=False,mod=None):
     env=dict(os.environ,DM_RULESET='native',DM_PRIVATE_GATES='0')
     build_runtime(work,logs/'native-runtime.log',os.cpu_count() or 4,env)
     run=step_runner(work,env,tree)
+    py=tools_python(work,run)
     if code:
-        py=tools_python(work,run)
         print('code mods: '+(f'merging {Path(mod).name} into main' if mod else 'main without code mods'),flush=True)
         code_steps(tree,Path(mod).expanduser().resolve() if mod else None,run,py)
+    else:write_cheat_words(tree,run,py)
     install_translator(tree)   # the seed below is this repository's translator's; so must the App's in-game one be
     # The new runtime asks for every translation again: the ones whose request is the same are kept, the others made again
     # (prepare_ns2_seed.py, totk_shader_rt.m seed_verified), and only the libraries whose source changed are compiled.
@@ -986,7 +997,9 @@ def tools_python(work,run):
     """<work>/venv's Python with requirements.txt, made when it is missing or broken (a Launcher moved away, the folder
     tidied up): an update makes it as the full build does, not only tells of it (the website's reports 401-403)."""
     py=work/'venv/bin/python'
-    if not work_env.usable(work/'venv'):run([sys.executable,'-m','venv','--clear',work/'venv'],'python-environment',work)
+    # an environment of an older Python (no compression.zstd) is made again too, where this one is newer
+    old=lambda:sys.version_info>=(3,14) and subprocess.run([py,'-c','import compression.zstd'],capture_output=True).returncode
+    if not work_env.usable(work/'venv') or old():run([sys.executable,'-m','venv','--clear',work/'venv'],'python-environment',work)
     dependencies=subprocess.run([py,'-c','import lz4.block,capstone,zbic'],capture_output=True)
     if dependencies.returncode:run([py,'-m','pip','install','-r',GAME/'requirements.txt'],'python-dependencies',work)
     return py
@@ -1127,6 +1140,15 @@ def structck_passed(tree,name):
     try:return json.loads((tree/'rewritten/oot'/(name+STRUCTCK_RECORD)).read_text())
     except (OSError,ValueError):return {}
 
+def write_cheat_words(tree,run,py):
+    """Which words of main are this app's own (runtime/cheats.c: without it no cheat writes main's code). Every way of
+    making the App writes it: the express update too, which leaves main as it is (code_steps does not run there)."""
+    retail=tree/'extracted/oot/exefs/main'
+    if not retail.is_file():
+        print(f'cheats: {retail} is missing, so cheats that change code stay off in this App (a full build brings it back)',flush=True);return
+    run([py,GAME/'scripts/rewritten_words.py',retail,tree/'rewritten/oot/main.patched.bin',
+         tree/'build/game-data/oot/main.rewritten-words'],'prepare-cheat-rewrite-record')
+
 def code_steps(tree,mod,run,py):
     """main from the retail module, or with the code patches of mod (a folder with exefs/, None for none) merged first
     (merge_mod_code), rewritten when its rewrite is not already the one this merge needs, checked (structck), and the
@@ -1157,6 +1179,7 @@ def code_steps(tree,mod,run,py):
     report.write_text(json.dumps(dict(format=1,status='pass',rom_version='oot',module_file_sha256=hashes,
                                       **({'mod_exefs':{k:merged[k]for k in('folder','folder_sha256','patches','edit_bytes','patched_main_sha256','rewritten_main_sha256','rewriter_sha256','notes')}}if merged else{})),indent=2)+'\n')
     run([py,'scripts/prepare_runtime.py','--version','oot'],'prepare_runtime')
+    write_cheat_words(tree,run,py)
     return merged
 
 def build(args, source):
